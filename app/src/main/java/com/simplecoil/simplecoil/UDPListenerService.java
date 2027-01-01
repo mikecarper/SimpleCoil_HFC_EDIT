@@ -69,13 +69,13 @@ public class UDPListenerService extends Service {
     private static final String TAG = "UDPSvc";
     private final Object relayReceiveLock = new Object();
     public void receiveRelayedDatagram(InetAddress source, byte[] payload) {
-        if (keepListening && !mDestroyed) dispatchDatagram(source, payload, 0, payload.length);
+        if (keepListening && !mDestroyed) dispatchDatagram(source, payload, 0, payload.length, false);
     }
-    private void dispatchDatagram(InetAddress source, byte[] payload, int offset, int length) {
+    private void dispatchDatagram(InetAddress source, byte[] payload, int offset, int length, boolean nativeUdp) {
         synchronized (relayReceiveLock) {
             if (GpsDelta.matches(payload, offset, length)) processGpsDelta(source, payload, offset, length);
             else if (CombatPacket.looksLikeCombat(payload, offset, length)) processCombatPacket(source, payload, offset, length);
-            else if (PeerStatePacket.looksLikePeerState(payload, offset, length)) processPeerStatePacket(source, payload, offset, length);
+            else if (PeerStatePacket.looksLikePeerState(payload, offset, length)) processPeerStatePacket(source, payload, offset, length, nativeUdp);
             else processMessage(source, new String(payload, offset, length, StandardCharsets.UTF_8));
         }
     }
@@ -444,7 +444,7 @@ public class UDPListenerService extends Service {
                     packet.setLength(recvBuf.length);
                     socket.receive(packet);
                     if (generation != mListenerGeneration || !keepListening) break;
-                    dispatchDatagram(packet.getAddress(), packet.getData(), packet.getOffset(), packet.getLength());
+                    dispatchDatagram(packet.getAddress(), packet.getData(), packet.getOffset(), packet.getLength(), true);
                 } catch (SocketTimeoutException e) {
                     // do nothing
                 } catch (RuntimeException e) {
@@ -874,7 +874,7 @@ public class UDPListenerService extends Service {
     }
 
     /** Cache player gossip or apply one authoritative host tick. */
-    private void processPeerStatePacket(InetAddress ip, byte[] payload, int offset, int length) {
+    private void processPeerStatePacket(InetAddress ip, byte[] payload, int offset, int length, boolean nativeUdp) {
         if (ip == null)
             return;
         if (mMyIP == null)
@@ -927,6 +927,9 @@ public class UDPListenerService extends Service {
                 // even if TCP clears the live roster before the end receipt.
                 mLastRoundParticipants.put(ip, decoded.senderID);
             }
+            if (authorityTick || mStateAuthority)
+                GameRelayService.observedState(decoded.roundToken, decoded.senderID,
+                        decoded.snapshotSequence, nativeUdp);
             // The TCP host chooses the fixed lobby origin. A self-contained UDP
             // header must not let another player relocate everybody's map markers.
             if (authorityTick && globals.mGpsOffset == null && decoded.origin != null)
@@ -3729,11 +3732,17 @@ public class UDPListenerService extends Service {
         Runnable sendTask = () -> {
             synchronized (mSendLock) {
                 DatagramPacket packet = new DatagramPacket(payload, payload.length);
+                if (!isCurrentSend(generation)) return;
+                // Mirror one publication, independent of how many native LAN
+                // destinations get it. Repeated event snapshots bypass gating.
+                boolean periodic = repeatCount == 1 && (PeerStatePacket.looksLikePeerState(payload, 0, payload.length)
+                        || GpsDelta.matches(payload, 0, payload.length));
+                boolean relayed = periodic && GameRelayService.mirrorUpdate(port, payload);
                 for (int repeat = 0; repeat < repeatCount; repeat++) {
                     for (InetAddress ip : recipients) {
                         if (!isCurrentSend(generation) || Thread.currentThread().isInterrupted())
                             return;
-                        sendDatagram(packet, ip, port);
+                        sendDatagram(packet, ip, port, periodic, relayed);
                     }
                     if (repeat + 1 < repeatCount) {
                         try {
@@ -3806,13 +3815,17 @@ public class UDPListenerService extends Service {
 
     // Called with mSendLock held.  A packet object and socket are shared by the serial sender;
     // only the destination changes between recipients.
-    private void sendDatagram(DatagramPacket packet, InetAddress ip, int port) {
+    private void sendDatagram(DatagramPacket packet, InetAddress ip, int port, boolean periodic, boolean relayed) {
         try {
             if (BuildConfig.DEBUG)
                 Log.d(TAG, "sending UDP packet to " + ip + ":" + port);
             packet.setAddress(ip);
             packet.setPort(port);
-            sendGamePacket(getSendSocketLocked(), packet);
+            if (!periodic) sendGamePacket(getSendSocketLocked(), packet);
+            else {
+                try { getSendSocketLocked().send(packet); }
+                catch (IOException failure) { if (!relayed) throw failure; }
+            }
         } catch (SocketException e) {
             closeSendSocketLocked();
             Log.e(TAG, "Socket Error:", e);

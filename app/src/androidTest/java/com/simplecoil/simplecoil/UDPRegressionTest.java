@@ -1753,9 +1753,9 @@ public class UDPRegressionTest {
 
     private void receiveState(InetAddress sender, byte[] payload) throws Exception {
         Method method = UDPListenerService.class.getDeclaredMethod("processPeerStatePacket",
-                InetAddress.class, byte[].class, int.class, int.class);
+                InetAddress.class, byte[].class, int.class, int.class, boolean.class);
         method.setAccessible(true);
-        method.invoke(service, sender, payload, 0, payload.length);
+        method.invoke(service, sender, payload, 0, payload.length, true);
     }
 
     private void receiveCombat(InetAddress sender, byte[] payload) throws Exception {

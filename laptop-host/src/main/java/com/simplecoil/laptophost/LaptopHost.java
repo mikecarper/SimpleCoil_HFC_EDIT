@@ -256,7 +256,7 @@ public final class LaptopHost {
                 relayMesh = new com.simplecoil.protocol.RelayMesh(relayNode, next,
                         new InetSocketAddress(config.tcpPort + 4), new com.simplecoil.protocol.RelayMesh.Listener() {
                     @Override public void datagram(InetAddress source, InetAddress target, int port, byte[] payload) {
-                        if (port == config.udpPort) dispatchGameDatagram(source, payload, 0, payload.length);
+                        if (port == config.udpPort) dispatchGameDatagram(source, payload, 0, payload.length, false);
                     }
                     @Override public boolean accept(Socket socket, int port) {
                         if (stopping || port != config.tcpPort) return false;
@@ -270,10 +270,10 @@ public final class LaptopHost {
             System.err.println("Game relay unavailable: " + failure.getMessage());return null;
         }
     }
-    private void dispatchGameDatagram(InetAddress source, byte[] payload, int offset, int length) {
+    private void dispatchGameDatagram(InetAddress source, byte[] payload, int offset, int length, boolean nativeUdp) {
         if (GpsDelta.matches(payload, offset, length)) handleGpsDelta(source, payload, offset, length);
         else if (CombatPacket.looksLike(payload, offset, length)) handleCombatEvent(source, payload, offset, length);
-        else if (StatePacket.looksLike(payload, offset, length)) handleStateGossip(source, payload, offset, length);
+        else if (StatePacket.looksLike(payload, offset, length)) handleStateGossip(source, payload, offset, length, nativeUdp);
         else handleUdpDiscovery(source, new String(payload, offset, length, StandardCharsets.UTF_8));
     }
     private void sendGameDatagram(DatagramSocket socket, DatagramPacket packet) throws IOException {
@@ -534,7 +534,7 @@ public final class LaptopHost {
             try {
                 DatagramPacket packet = new DatagramPacket(buffer, buffer.length);
                 udpServer.receive(packet);
-                dispatchGameDatagram(packet.getAddress(), packet.getData(), packet.getOffset(), packet.getLength());
+                dispatchGameDatagram(packet.getAddress(), packet.getData(), packet.getOffset(), packet.getLength(), true);
             } catch (SocketException e) {
                 if (!stopping)
                     System.err.println("UDP discovery stopped: " + e.getMessage());
@@ -749,17 +749,20 @@ public final class LaptopHost {
                     destinations.add(client.gpsBroadcast);
         }
         DatagramSocket socket = udpServer;
-        if (payload == null || socket == null || socket.isClosed()) return;
+        if (payload == null) return;
+        com.simplecoil.protocol.RelayMesh mesh = relayMesh;
+        if (mesh != null) mesh.mirrorUpdate(config.udpPort, payload);
+        if (socket == null || socket.isClosed()) return;
         if (destinations.isEmpty())
             destinations.add(com.simplecoil.protocol.RelayConfig.ipv4("255.255.255.255"));
         for (InetAddress destination : destinations) {
             try {
-                sendGameDatagram(socket, new DatagramPacket(payload, payload.length, destination, config.udpPort));
+                socket.send(new DatagramPacket(payload, payload.length, destination, config.udpPort));
             } catch (IOException ignored) { } // The one-second state tick repairs loss.
         }
     }
 
-    private void handleStateGossip(InetAddress source, byte[] payload, int offset, int length) {
+    private void handleStateGossip(InetAddress source, byte[] payload, int offset, int length, boolean nativeUdp) {
         StatePacket decoded = StatePacket.decode(payload, offset, length);
         if (decoded == null || decoded.networkVersion != NETWORK_VERSION || decoded.senderID <= 0
                 || decoded.gameMode != config.gameMode.wireValue)
@@ -771,9 +774,11 @@ public final class LaptopHost {
             Player player = players.get(decoded.senderID);
             StateRow owned = decoded.rows[decoded.senderID];
             if (player == null || player.benched() || owned == null || !source.equals(player.address)
-                    || roundRoster != null && !roundRoster.accepts(decoded.senderID, owned.generation)
-                    || decoded.packetSequence <= lastGossipPacketSequence[decoded.senderID])
+                    || roundRoster != null && !roundRoster.accepts(decoded.senderID, owned.generation))
                 return;
+            com.simplecoil.protocol.RelayMesh mesh = relayMesh;
+            if (mesh != null) mesh.observedState(decoded.roundToken, decoded.senderID, decoded.packetSequence, nativeUdp);
+            if (decoded.packetSequence <= lastGossipPacketSequence[decoded.senderID]) return;
             lastGossipPacketSequence[decoded.senderID] = decoded.packetSequence;
             StateRow current = gossipState[decoded.senderID];
             if (current == null || owned.ownerSequence > current.ownerSequence) {
@@ -889,6 +894,10 @@ public final class LaptopHost {
                     recipients.add(player.address);
             }
         }
+        // The relay selects its recipients once. Native broadcast and
+        // per-phone Wi-Fi copies of the same tick stay off the buddy link.
+        com.simplecoil.protocol.RelayMesh mesh = relayMesh;
+        if (mesh != null) mesh.mirrorUpdate(config.udpPort, payload);
         DatagramSocket socket = udpServer;
         if (socket == null || socket.isClosed())
             return;
@@ -898,7 +907,7 @@ public final class LaptopHost {
         }
         for (InetAddress address : recipients) {
             try {
-                sendGameDatagram(socket, new DatagramPacket(payload, payload.length, address, config.udpPort));
+                socket.send(new DatagramPacket(payload, payload.length, address, config.udpPort));
             } catch (IOException ignored) {
                 // The next one-second authority tick repairs a dropped send.
             }

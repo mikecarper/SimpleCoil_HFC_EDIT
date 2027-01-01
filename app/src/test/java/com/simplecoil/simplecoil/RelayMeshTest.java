@@ -1,5 +1,7 @@
 package com.simplecoil.simplecoil;
 
+import com.simplecoil.protocol.GpsDelta;
+import com.simplecoil.protocol.GpsOffset;
 import com.simplecoil.protocol.RelayConfig;
 import com.simplecoil.protocol.RelayMesh;
 import org.junit.Test;
@@ -20,10 +22,12 @@ public class RelayMeshTest {
         return new RelayConfig(key, C, B, members);
     }
     private static final class Receiver implements RelayMesh.Listener {
+        final BlockingQueue<byte[]> raw = new LinkedBlockingQueue<>();
         final BlockingQueue<String> packets = new LinkedBlockingQueue<>();
         final BlockingQueue<Socket> sockets = new LinkedBlockingQueue<>();
         final BlockingQueue<String> diagnostics = new LinkedBlockingQueue<>();
         @Override public void datagram(InetAddress source, InetAddress destination, int port, byte[] bytes) {
+            raw.offer(bytes);
             packets.add(source.getHostAddress() + ":" + port + ":" + new String(bytes, java.nio.charset.StandardCharsets.UTF_8));
         }
         @Override public boolean accept(Socket socket, int port) { return port == 17510 && sockets.offer(socket); }
@@ -278,6 +282,29 @@ public class RelayMeshTest {
         }
     }
 
+    @Test public void singleControlReplySurvivesOneWayStallWithHealthyUpstreamPings() throws Exception {
+        RelayConfig membership = config(KEY);
+        Receiver cr = new Receiver();
+        try (RelayMesh a = mesh(A, membership, new Receiver()); RelayMesh b = mesh(B, membership, new Receiver());
+             RelayMesh host = mesh(C, membership, cr)) {
+            attach(a, b);
+            GateSocket[] alternate = attach(b, host), direct = attach(a, host);
+            await(() -> a.links() == 2 && host.links() == 2);
+            await(a::hostReachable);
+            try (Socket client = a.open(host.localAddress(), 17510, 3000);
+                 Socket server = cr.sockets.poll(3, TimeUnit.SECONDS)) {
+                assertNotNull(server);
+                client.setSoTimeout(4000);
+                direct[1].pause();
+                server.getOutputStream().write(87);
+                assertTrue(direct[1].waiting.await(2, TimeUnit.SECONDS));
+                assertEquals(87, client.getInputStream().read());
+                assertTrue(alternate[1].frameWrites.get(4) > 0);
+                assertEquals(2, host.links());
+            }
+        }
+    }
+
     @Test public void fullPreferredWriterUsesFreeAlternateForQueuedByteGaps() throws Exception {
         RelayConfig config = config(KEY);Receiver cr = new Receiver();
         try (RelayMesh a = mesh(A, config, new Receiver());RelayMesh b = mesh(B, config, new Receiver());
@@ -321,6 +348,144 @@ public class RelayMeshTest {
                     new DataOutputStream(client.getOutputStream()).writeUTF("new-stream-same-player");
                     assertEquals("new-stream-same-player", new DataInputStream(server.getInputStream()).readUTF());
                 }
+            }
+        }
+    }
+
+    private static byte[] tick(UUID round, int player, long sequence) {
+        return PeerStatePacket.encode(NetMsg.NETWORK_VERSION_NUMBER, round, sequence, player,
+                Globals.GAME_MODE_2TEAMS, null);
+    }
+
+    private static byte[] event(UUID round, int kind, int serial) {
+        return CombatPacket.encode(NetMsg.NETWORK_VERSION_NUMBER, round, kind,
+                PeerStatePacket.EVENT_HIT, 1, 2, serial);
+    }
+
+    private static byte[] movement(UUID round, int player, int seq) {
+        GpsDelta.Fix row = new GpsDelta.Fix(player, 0, seq, 12, 3, 100);
+        return GpsDelta.encode(round, GpsOffset.create(47, -122), 0, Collections.singletonList(row), 110);
+    }
+
+    @Test public void blockedBuddyPrioritizesCombatAndKeepsNewestStateAndDistinctGpsSeats() throws Exception {
+        RelayConfig membership = config(KEY);
+        UUID round = UUID.randomUUID();
+        Receiver ar = new Receiver();
+        try (RelayMesh a = mesh(A, membership, ar); RelayMesh host = mesh(C, membership, new Receiver())) {
+            GateSocket[] link = attach(host, a);
+            await(a::hostReachable);
+            link[0].pause();
+            host.datagram(a.localAddress(), 17500, new byte[]{1});
+            assertTrue(link[0].waiting.await(3, TimeUnit.SECONDS));
+            for (int i = 1; i <= 160; i++) {
+                host.mirrorUpdate(17500, tick(round, 0, i));
+                host.mirrorUpdate(17500, movement(round, 1, i));
+            }
+            host.mirrorUpdate(17500, movement(round, 2, 70));
+            byte[] hit = event(round, CombatPacket.KIND_EVENT, 71);
+            byte[] ack = event(round, CombatPacket.KIND_ACK, 71);
+            host.datagram(a.localAddress(), 17500, hit);
+            host.datagram(a.localAddress(), 17500, ack);
+            link[0].resume();
+            assertArrayEquals(new byte[]{1}, ar.raw.poll(2, TimeUnit.SECONDS));
+            assertArrayEquals(hit, ar.raw.poll(2, TimeUnit.SECONDS));
+            assertArrayEquals(ack, ar.raw.poll(2, TimeUnit.SECONDS));
+            assertArrayEquals(tick(round, 0, 160), ar.raw.poll(2, TimeUnit.SECONDS));
+            assertArrayEquals(movement(round, 1, 160), ar.raw.poll(2, TimeUnit.SECONDS));
+            assertArrayEquals(movement(round, 2, 70), ar.raw.poll(2, TimeUnit.SECONDS));
+            assertNull(ar.raw.poll(100, TimeUnit.MILLISECONDS));
+        }
+    }
+
+    @Test public void combatCanDisplaceQueuedBulkTrafficWhenTheBuddyQueueIsFull() throws Exception {
+        RelayConfig membership = config(KEY);
+        Receiver cr = new Receiver();
+        try (RelayMesh a = mesh(A, membership, new Receiver()); RelayMesh host = mesh(C, membership, cr)) {
+            GateSocket[] link = attach(a, host);
+            await(a::hostReachable);
+            link[0].pause();
+            a.datagram(host.localAddress(), 17500, new byte[]{1});
+            assertTrue(link[0].waiting.await(3, TimeUnit.SECONDS));
+            for (int i = 0; i < 200; i++) a.datagram(host.localAddress(), 17500, new byte[]{2});
+            byte[] hit = event(UUID.randomUUID(), CombatPacket.KIND_EVENT, 7);
+            a.datagram(host.localAddress(), 17500, hit);
+            link[0].resume();
+            assertArrayEquals(new byte[]{1}, cr.raw.poll(2, TimeUnit.SECONDS));
+            assertArrayEquals(hit, cr.raw.poll(2, TimeUnit.SECONDS));
+        }
+    }
+
+    @Test public void standbyIsQuietUntilNativeUdpFailsAndPeerGossipReturnsIfHostStops() throws Exception {
+        RelayConfig membership = config(KEY);
+        Receiver ar = new Receiver(), br = new Receiver(), cr = new Receiver();
+        UUID round = UUID.randomUUID();
+        try (RelayMesh a = mesh(A, membership, ar); RelayMesh b = mesh(B, membership, br);
+             RelayMesh host = mesh(C, membership, cr)) {
+            GateSocket[] buddy = attach(a, b);
+            attach(b, host);
+            await(a::hostReachable);
+            a.observedState(round, 0, 1, true);
+            b.observedState(round, 0, 1, true);
+            host.observedState(round, 1, 1, true);
+            host.observedState(round, 2, 1, true);
+            Thread.sleep(1300);
+            host.mirrorUpdate(17500, tick(round, 0, 2));
+            a.mirrorUpdate(17500, tick(round, 1, 2));
+            assertNull(ar.raw.poll(120, TimeUnit.MILLISECONDS));
+            assertNull(cr.raw.poll(120, TimeUnit.MILLISECONDS));
+            assertEquals(0, buddy[0].frameWrites.get(1) + buddy[1].frameWrites.get(1));
+
+            // A working TCP path cannot mask lost UDP. Advance past the
+            // reported tick, leaving the helper's own Wi-Fi healthy.
+            b.observedState(round, 0, 4, true);
+            host.mirrorUpdate(17500, tick(round, 0, 4));
+            assertArrayEquals(tick(round, 0, 4), ar.raw.poll(2, TimeUnit.SECONDS));
+            a.observedState(round, 0, 4, false);
+            host.mirrorUpdate(17500, movement(round, 2, 5));
+            assertArrayEquals(movement(round, 2, 5), ar.raw.poll(2, TimeUnit.SECONDS));
+            host.close();
+            await(() -> b.links() == 1);
+            br.raw.clear();
+            Thread.sleep(2450);
+            byte[] gossip = tick(round, 1, 6);
+            a.mirrorUpdate(17500, gossip);
+            assertArrayEquals(gossip, br.raw.poll(2, TimeUnit.SECONDS));
+        }
+    }
+
+    @Test public void twoBuddiesForwardStateCombatAcksAndControlAcrossMultipleHops() throws Exception {
+        UUID fourth = new UUID(1, 4);
+        Map<UUID, RelayConfig.Member> members = new LinkedHashMap<>(config(KEY).members);
+        members.put(fourth, new RelayConfig.Member(fourth, RelayConfig.ipv4("10.80.0.4"), ""));
+        RelayConfig membership = new RelayConfig(KEY, C, B, members);
+        Receiver ar = new Receiver(), br = new Receiver(), cr = new Receiver(), dr = new Receiver();
+        UUID round = UUID.randomUUID();
+        try (RelayMesh a = mesh(A, membership, ar); RelayMesh b = mesh(B, membership, br);
+             RelayMesh d = mesh(fourth, membership, dr); RelayMesh host = mesh(C, membership, cr)) {
+            attach(a, b);attach(b, d);attach(d, host);
+            await(a::hostReachable);
+            try (Socket client = a.open(host.localAddress(), 17510, 3000);
+                 Socket server = cr.sockets.poll(3, TimeUnit.SECONDS)) {
+                assertNotNull(server);
+                client.setSoTimeout(3000);
+                server.setSoTimeout(3000);
+                a.observedState(round, 0, 1, false);
+                byte[] state = tick(round, 1, 2);
+                a.mirrorUpdate(17500, state);
+                assertArrayEquals(state, cr.raw.poll(2, TimeUnit.SECONDS));
+                assertTrue(br.raw.isEmpty() && dr.raw.isEmpty());
+                host.mirrorUpdate(17500, tick(round, 0, 2));
+                assertArrayEquals(tick(round, 0, 2), ar.raw.poll(2, TimeUnit.SECONDS));
+                byte[] hit = event(round, CombatPacket.KIND_EVENT, 11);
+                a.datagram(RelayConfig.ipv4("255.255.255.255"), 17500, hit);
+                assertArrayEquals(hit, cr.raw.poll(2, TimeUnit.SECONDS));
+                byte[] ack = event(round, CombatPacket.KIND_ACK, 11);
+                host.datagram(a.localAddress(), 17500, ack);
+                assertArrayEquals(ack, ar.raw.poll(2, TimeUnit.SECONDS));
+                server.getOutputStream().write(77);
+                assertEquals(77, client.getInputStream().read());
+                client.getOutputStream().write(91);
+                assertEquals(91, server.getInputStream().read());
             }
         }
     }

@@ -43,6 +43,17 @@ public final class GpsDelta {
                 && ByteBuffer.wrap(data, offset, 4).getInt() == MAGIC;
     }
 
+    // A newer queued movement batch can replace an older one only when
+    // every seat and generation is covered by both (host batches are sorted).
+    static boolean sameSeats(byte[] first, byte[] second) {
+        if (first.length != second.length || first.length < HEADER + RECORD
+                || (first.length - HEADER) % RECORD != 0 || !matches(first, 0, first.length)
+                || !matches(second, 0, second.length)) return false;
+        for (int i = HEADER; i < first.length; i += RECORD)
+            if (first[i] != second[i] || first[i + 1] != second[i + 1]) return false;
+        return true;
+    }
+
     public static GpsDelta decode(byte[] data, int offset, int size, long now) {
         if (!matches(data, offset, size) || size < HEADER + RECORD || size > HEADER + 32 * RECORD
                 || (size - HEADER) % RECORD != 0) return null;

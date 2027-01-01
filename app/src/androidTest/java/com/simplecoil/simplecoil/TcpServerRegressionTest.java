@@ -1009,6 +1009,7 @@ public class TcpServerRegressionTest {
             synchronized (client) {
                 assertFalse((Boolean) get(client, "writing"));
                 assertTrue(((Queue<?>) get(client, "outbound")).isEmpty());
+                assertTrue(((Queue<?>) get(client, "replay")).isEmpty());
             }
         }
     }

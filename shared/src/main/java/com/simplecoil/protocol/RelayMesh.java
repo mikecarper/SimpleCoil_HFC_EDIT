@@ -11,7 +11,9 @@ public final class RelayMesh implements Closeable {
     private static final int MAGIC = 0x4c475231, MAX_PAYLOAD = 8192, HOPS = 6;
     private static final int PING = 0, UDP = 1, OPEN = 2, OPEN_ACK = 3, DATA = 4, ACK = 5, CLOSE = 6;
     private static final long ROUTE_LIFETIME_MS = 3500;
-    private static final UUID ZERO = new UUID(0, 0);
+    private static final UUID ZERO = RelayTraffic.NONE;
+    private static final InetAddress BROADCAST = RelayConfig.ipv4("255.255.255.255");
+    private final RelayTraffic traffic = new RelayTraffic();
     public interface Listener {
         void datagram(InetAddress source, InetAddress destination, int port, byte[] payload);
         boolean accept(Socket socket, int port);
@@ -68,11 +70,19 @@ public final class RelayMesh implements Closeable {
                 || !next.members.get(self).address.equals(localAddress()))
             throw new IllegalArgumentException("A changed relay session requires a new mesh");
         synchronized (routes) {
+            if (!next.host.equals(config.host) || membershipChanged(config, next)) traffic.reset();
             config = next;
             for (Map.Entry<UUID, LearnedRoute> entry : routes.entrySet())
                 if (!next.accepts(entry.getKey(), entry.getValue().source)) routes.remove(entry.getKey(), entry.getValue());
         }
         for (Link link : links) if (!next.accepts(link.peer, link.logical)) link.close("membership changed");
+    }
+
+    private static boolean membershipChanged(RelayConfig previous, RelayConfig next) {
+        if (previous.members.size() != next.members.size()) return true;
+        for (RelayConfig.Member member : previous.members.values())
+            if (!next.accepts(member.id, member.address)) return true;
+        return false;
     }
 
     /** Nonblocking and idempotent for a physical endpoint. */
@@ -130,6 +140,52 @@ public final class RelayMesh implements Closeable {
         publish(UDP, destination, port, ZERO, 0, payload);return true;
     }
 
+    /** Report an admitted state packet, including native copies that lost the race to the relay. */
+    public void observedState(UUID round, int owner, long sequence, boolean nativeUdp) {
+        if ((owner == 0) != self.equals(config.host))
+            traffic.observe(round, owner, sequence, nativeUdp, now());
+    }
+
+    /**
+     * Called once per periodic publication, before native UDP fans out to its
+     * broadcast and unicast destinations. Never gate combat or round controls.
+     */
+    public void mirrorUpdate(int port, byte[] payload) {
+        if (closed || payload == null || payload.length > 1472 || port < 1 || port > 65535) return;
+        RelayTraffic.Update update = RelayTraffic.Update.read(payload);
+        if (update == null || update.owner > 32) return;
+        RelayConfig current = config;
+        long time = now();
+        if (self.equals(current.host)) {
+            // A playing host's own row is already in its authority snapshot.
+            if (update.owner != 0) return;
+            traffic.publishing(update);
+            for (RelayConfig.Member phone : current.members.values()) {
+                if (phone.id.equals(self) || traffic.nativeDownlink(phone.address, time)) continue;
+                // Retained lobby members can have no path. Avoid flooding
+                // every link for each of those old addresses.
+                LearnedRoute route = routes.get(phone.id);
+                if (!hasPeer(phone.id) && (route == null || time - route.seenAt >= ROUTE_LIFETIME_MS)
+                        && !hasStream(phone.address)) continue;
+                publish(UDP, phone.address, port, update.round, update.tick, payload);
+            }
+        } else if (update.owner != 0) {
+            InetAddress host = current.members.get(current.host).address;
+            // A live TCP link alone does not prove the host is publishing
+            // state. Restore peer gossip while waiting for a valid tick.
+            if (update.tick > 0 && !traffic.hasHost(update.round, time))
+                publish(UDP, BROADCAST, port, update.round, update.tick, payload);
+            else if (!traffic.nativeUplink(update, host, time))
+                publish(UDP, host, port, update.round, update.tick, payload);
+        }
+    }
+
+    private boolean hasStream(InetAddress address) {
+        for (VirtualSocket stream : streams.values())
+            if (!stream.socketClosed && address.equals(stream.remote)) return true;
+        return false;
+    }
+
     public Socket open(InetAddress destination, int port, int timeout) throws IOException {
         if (closed || !hostReachable() || !destination.equals(config.members.get(config.host).address))
             throw new ConnectException("Game host is not reachable over the relay");
@@ -148,7 +204,22 @@ public final class RelayMesh implements Closeable {
     private void tick() {
         if (closed) return;
         long time = now();
-        if (time - lastPing >= 1000) { lastPing = time;publish(PING, RelayConfig.ipv4("255.255.255.255"), 0, ZERO, 0, new byte[0]); }
+        if (time - lastPing >= 1000) {
+            lastPing = time;
+            RelayConfig current = config;
+            boolean host = self.equals(current.host);
+            RelayTraffic.Report report = traffic.heartbeat(host, time);
+            // Only the host's heartbeat propagates across the graph. Phone
+            // pings establish the reverse route all the way back to the host.
+            publish(PING, host ? BROADCAST : current.members.get(current.host).address,
+                    0, report.round, report.value, new byte[0]);
+            // An unused edge of a cycle must stay warm for instant failover.
+            for (Link link : links) {
+                if (time - link.lastSentAt < 2000) continue;
+                enqueue(link, new Frame(PING, self, sequence.incrementAndGet(), localAddress(),
+                        link.logical, 0, report.round, report.value, new byte[0], 1));
+            }
+        }
         for (VirtualSocket socket : streams.values()) {
             try { socket.retry(time); }
             catch (IOException failure) { socket.abort("retry: " + failure.getClass().getSimpleName()); }
@@ -178,8 +249,11 @@ public final class RelayMesh implements Closeable {
         long time = now();incoming.lastReadAt = time;
         learnRoute(frame, incoming, time);
         if (!remember(frame)) return;
-        if (frame.origin.equals(current.host)) hostSeenAt = now();
-        boolean broadcast = frame.destination.getHostAddress().equals("255.255.255.255");
+        if (frame.origin.equals(current.host)) hostSeenAt = time;
+        boolean broadcast = frame.destination.equals(BROADCAST);
+        if (frame.type == PING && (frame.origin.equals(current.host)
+                || self.equals(current.host) && frame.destination.equals(localAddress())))
+            traffic.report(frame.source, frame.stream, frame.offset, time);
         if (broadcast || frame.destination.equals(localAddress())) {
             if (frame.type == UDP) {
                 if (frame.payload.length <= 1472) listener.datagram(frame.source, frame.destination, frame.port, frame.payload);
@@ -219,7 +293,7 @@ public final class RelayMesh implements Closeable {
     }
 
     private void forward(Frame frame, Link incoming) {
-        if (!frame.destination.getHostAddress().equals("255.255.255.255")) {
+        if (!frame.destination.equals(BROADCAST)) {
             long time = now();
             // An old native TCP connection can remain established after its
             // phone leaves Wi-Fi coverage. Require recent traffic before using
@@ -287,7 +361,8 @@ public final class RelayMesh implements Closeable {
         final UUID peer;final InetAddress logical;final String endpoint;
         final FrameQueue queue = new FrameQueue();
         volatile boolean stopped;
-        volatile long lastReadAt = now();
+        volatile long lastReadAt = now(), lastSentAt = lastReadAt;
+        private volatile long writingSince;
         private volatile long congestedUntil;
         private long lastCongestionAt;
         Link(Socket socket, DataInputStream in, DataOutputStream out, UUID peer, InetAddress logical, String endpoint) {
@@ -301,7 +376,13 @@ public final class RelayMesh implements Closeable {
         void write() {
             try { while (!closed && !stopped) {
                 Frame frame = queue.poll(1000);
-                if (frame != null) { frame.write(out);out.flush(); }
+                if (frame != null) {
+                    writingSince = now();
+                    frame.write(out);
+                    out.flush();
+                    lastSentAt = now();
+                    writingSince = 0;
+                }
             } }
             catch (IOException | InterruptedException failure) { close("write: " + failure.getClass().getSimpleName()); }
             finally { close("writer stopped"); }
@@ -313,7 +394,12 @@ public final class RelayMesh implements Closeable {
             links.remove(this);closeQuietly(socket);listener.linkClosed(peer, reason);
         }
         boolean fresh(long time) { return !stopped && time - lastReadAt < ROUTE_LIFETIME_MS; }
-        boolean routable(long time) { return fresh(time) && time >= congestedUntil; }
+        boolean routable(long time) {
+            // Incoming heartbeats can stay healthy while this direction is
+            // blocked. Let a retry use a helper before the queue fills up.
+            long started = writingSince;
+            return fresh(time) && time >= congestedUntil && (started == 0 || time - started < 1000);
+        }
         void congested() {
             long time = now();
             // A queued retry is not evidence that the stalled writer made
@@ -331,9 +417,22 @@ public final class RelayMesh implements Closeable {
     private static final class FrameQueue {
         private static final int CAPACITY = 128;
         private final ArrayDeque<Frame> metadata = new ArrayDeque<>(), data = new ArrayDeque<>(), state = new ArrayDeque<>();
-        private int dataSinceState;
+        private final ArrayDeque<Frame> combat = new ArrayDeque<>();
+        private int dataSinceState, consecutiveCombat;
         synchronized boolean offer(Frame frame) {
-            if (frame.type == DATA) {
+            boolean urgent = frame.type == UDP && RelayTraffic.combat(frame.payload);
+            if (frame.type == UDP && !ZERO.equals(frame.stream)) {
+                // Only periodic publications carry a round in the relay
+                // envelope. Keep explicit events and unrelated GPS rows.
+                Iterator<Frame> pending = state.iterator();
+                while (pending.hasNext()) {
+                    Frame queued = pending.next();
+                    if (!sameFlow(queued, frame) || !replaces(queued, frame)) continue;
+                    if (queued.sequence > frame.sequence) return true;
+                    pending.remove();
+                    break;
+                }
+            } else if (frame.type == DATA) {
                 // A retry gets a new flooding sequence number but retains its
                 // stream offset. Keep only one queued copy of those bytes.
                 for (Frame queued : data)
@@ -349,22 +448,31 @@ public final class RelayMesh implements Closeable {
                     iterator.remove();break;
                 }
             }
-            if (metadata.size() + data.size() + state.size() >= CAPACITY) {
-                if (frame.type == UDP) return false;
+            if (metadata.size() + data.size() + state.size() + combat.size() >= CAPACITY) {
+                if (frame.type == UDP && !urgent) return false;
                 if (!state.isEmpty()) state.removeFirst();
                 else if (frame.type != DATA && !data.isEmpty()) data.removeLast();
+                else if (frame.type != UDP && frame.type != PING && !combat.isEmpty()) combat.removeFirst();
                 else return false;
             }
-            (frame.type == UDP ? state : frame.type == DATA ? data : metadata).addLast(frame);
+            (urgent ? combat : frame.type == UDP ? state : frame.type == DATA ? data : metadata).addLast(frame);
             notifyAll();return true;
         }
         synchronized Frame poll(long timeout) throws InterruptedException {
             long deadline = now() + timeout;
-            while (metadata.isEmpty() && data.isEmpty() && state.isEmpty()) {
+            while (metadata.isEmpty() && data.isEmpty() && state.isEmpty() && combat.isEmpty()) {
                 long remaining = deadline - now();
                 if (remaining <= 0) return null;
                 wait(remaining);
             }
+            // An event or ACK is next after the in-flight write. Give other
+            // lanes a turn during sustained full-auto fire.
+            if (!combat.isEmpty() && (consecutiveCombat < 8
+                    || metadata.isEmpty() && data.isEmpty() && state.isEmpty())) {
+                consecutiveCombat++;
+                return combat.removeFirst();
+            }
+            consecutiveCombat = 0;
             if (!metadata.isEmpty()) return metadata.removeFirst();
             if (!data.isEmpty() && (state.isEmpty() || dataSinceState < 8)) {
                 if (dataSinceState < 8) dataSinceState++;
@@ -372,9 +480,14 @@ public final class RelayMesh implements Closeable {
             }
             dataSinceState = 0;return state.removeFirst();
         }
+        private static boolean replaces(Frame first, Frame second) {
+            if (first.offset != 0 || second.offset != 0) return first.offset > 0 && second.offset > 0;
+            return GpsDelta.sameSeats(first.payload, second.payload);
+        }
         private static boolean sameFlow(Frame first, Frame second) {
             return first.type == second.type && first.origin.equals(second.origin)
-                    && first.stream.equals(second.stream) && first.destination.equals(second.destination)
+                    && (first.type == PING || first.stream.equals(second.stream))
+                    && first.destination.equals(second.destination)
                     && first.port == second.port;
         }
     }

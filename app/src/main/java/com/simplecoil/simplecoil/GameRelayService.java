@@ -94,6 +94,18 @@ public final class GameRelayService extends Service {
         if (service == null || service.mesh == null || !reachable(host)) return null;
         return service.mesh.open(host, port, timeout);
     }
+    static void observedState(UUID round, int owner, long sequence, boolean nativeUdp) {
+        GameRelayService service = instance;
+        RelayMesh mesh = service == null ? null : service.mesh;
+        if (mesh != null) mesh.observedState(round, owner, sequence, nativeUdp);
+    }
+    static boolean mirrorUpdate(int port, byte[] bytes) {
+        GameRelayService service = instance;
+        RelayMesh mesh = service == null ? null : service.mesh;
+        if (mesh == null || port != 17500) return false;
+        mesh.mirrorUpdate(port, bytes);
+        return mesh.links() > 0;
+    }
     public static boolean mirror(InetAddress destination, int port, byte[] bytes) {
         GameRelayService service = instance;RelayMesh mesh = service == null ? null : service.mesh;
         if (mesh == null || destination == null || port != 17500) return false;

@@ -694,7 +694,7 @@ public class TcpServer extends Service {
         if (clients == null) return;
         for (ClientData client : new ArrayList<>(clients.values())) {
             synchronized (client) {
-                while (client.writing || !client.outbound.isEmpty()) {
+                while (client.writing || client.hasPendingWritesLocked()) {
                     long remaining = end - System.nanoTime();
                     if (remaining <= 0) return;
                     try {
@@ -3879,7 +3879,16 @@ public class TcpServer extends Service {
             }
         }
 
+        // Reconnect can have up to 128 retained frames. Reuse their tokens
+        // one at a time rather than loading the entire history into the
+        // byte-limited queue for new writes.
+        private final Queue<String> replay = new LinkedList<>();
         private final Queue<OutboundMessage> outbound = new LinkedList<>();
+
+        private boolean hasPendingWritesLocked() {
+            return !replay.isEmpty() || !outbound.isEmpty();
+        }
+
         private int outboundBytes;
         private Thread writeWorker;
         private boolean writing;
@@ -3923,7 +3932,7 @@ public class TcpServer extends Service {
         }
 
         private void sendStartMessage(String message, StartDelivery delivery) {
-            if (!enqueue(message, false, false, false, null, delivery))
+            if (!enqueue(message, false, false, false, delivery))
                 mShutdownHandler.post(() -> delivery.complete(false));
         }
 
@@ -3943,22 +3952,16 @@ public class TcpServer extends Service {
 
         /** Only enqueue under shared roster locks; native writes belong to this client's worker. */
         private boolean enqueue(String message, boolean reliable, boolean clockReply,
-                                boolean terminal, String retainedToken) {
-            return enqueue(message, reliable, clockReply, terminal, retainedToken, null);
-        }
-
-        private boolean enqueue(String message, boolean reliable, boolean clockReply,
-                                boolean terminal, String retainedToken, StartDelivery startDelivery) {
+                                boolean terminal, StartDelivery startDelivery) {
             Socket retired = null;
             boolean accepted = false;
             synchronized (this) {
-                String token = retainedToken;
-                if (reliable) token = queueMessage(message);
+                String token = reliable ? queueMessage(message) : null;
                 if (out == null || clientSocket == null || closeAfterWrites || !keepListening)
                     return false;
                 int bytes = modifiedUtfBytes(message);
                 if (clockReply && bytes >= 0) bytes += 128; // Writer adds the epoch and current timestamp.
-                if (bytes < 0 || outbound.size() >= MAX_PENDING_CLIENT_WRITES
+                if (bytes < 0 || replay.size() + outbound.size() >= MAX_PENDING_CLIENT_WRITES
                         || bytes > MAX_PENDING_CLIENT_WRITE_BYTES - outboundBytes) {
                     Log.w(TAG, "Retiring slow TCP client with a full outbound queue: " + clientID);
                     retired = detachLocked(true);
@@ -4013,14 +4016,19 @@ public class TcpServer extends Service {
                 while (true) {
                     OutboundMessage pending;
                     synchronized (this) {
-                        if (outbound.isEmpty() && clientSocket != null && keepListening) {
+                        if (!hasPendingWritesLocked() && clientSocket != null && keepListening) {
                             writing = false;
                             notifyAll();
                             wait(CLIENT_WRITER_IDLE_MS);
                         }
-                        pending = outbound.poll();
-                        if (pending == null) return;
-                        outboundBytes -= pending.bytes;
+                        String retained = replay.poll();
+                        if (retained != null) {
+                            pending = new OutboundMessage(retained, retained, false, false, 0, null);
+                        } else {
+                            pending = outbound.poll();
+                            if (pending == null) return;
+                            outboundBytes -= pending.bytes;
+                        }
                         if (!isCurrentLocked(pending)) {
                             pending.finish(false, true);
                             continue;
@@ -4085,7 +4093,7 @@ public class TcpServer extends Service {
                         writeWorker = null;
                         writing = false;
                         // Enqueue can race the idle worker's exit. Transfer its pending work.
-                        if (!outbound.isEmpty() && clientSocket != null && keepListening
+                        if (hasPendingWritesLocked() && clientSocket != null && keepListening
                                 && !startWriterLocked()) retired = detachLocked(true);
                         notifyAll();
                     }
@@ -4121,6 +4129,7 @@ public class TcpServer extends Service {
             out = null;
             os = null;
             for (OutboundMessage pending : outbound) pending.finish(false, true);
+            replay.clear();
             outbound.clear();
             outboundBytes = 0;
             closeAfterWrites = false;
@@ -4139,11 +4148,14 @@ public class TcpServer extends Service {
 
         public void rejoin(Socket socket) {
             close();
+            Socket retired = null;
             synchronized (this) {
-                if (!initialize(socket, clientID)) return;
-                for (String message : new ArrayList<>(messageQueue))
-                    enqueue(message, false, false, false, message);
+                if (!initialize(socket, clientID) || !keepListening || messageQueue.isEmpty()) return;
+                replay.addAll(messageQueue);
+                if (writeWorker == null && !startWriterLocked()) retired = detachLocked(true);
+                else notifyAll();
             }
+            closeSocket(retired);
         }
     }
 

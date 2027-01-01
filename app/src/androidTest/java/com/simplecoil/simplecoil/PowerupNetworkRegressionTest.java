@@ -86,7 +86,8 @@ public class PowerupNetworkRegressionTest {
         globals.mBalancedRandom = false;
         roster = new RoundRoster(UUID.randomUUID().toString());
         for (int id = 1; id <= 3; id++) {
-            RoundRoster.Member member = roster.join(UUID.randomUUID().toString(), 1, 1, false, false, 0);
+            RoundRoster.Member member = roster.join(UUID.randomUUID().toString(), 1, 0, false, false, 0);
+            assertNotNull(member);
             assertEquals(id, member.id);
         }
         globals.installRoundRoster(roster);
@@ -119,10 +120,11 @@ public class PowerupNetworkRegressionTest {
 
     @After
     public void tearDown() throws Exception {
-        for (Object connection : connections.values()) invoke(connection, "close", new Class<?>[0]);
+        if (connections != null)
+            for (Object connection : connections.values()) invoke(connection, "close", new Class<?>[0]);
         InstrumentationRegistry.getInstrumentation().runOnMainSync(() -> {
-            server.onDestroy();
-            client.onDestroy();
+            if (server != null) server.onDestroy();
+            if (client != null) client.onDestroy();
         });
         globals.mRoundRoster = savedRoster;
         globals.mInfectedPlayers = savedInfected;
@@ -601,6 +603,10 @@ public class PowerupNetworkRegressionTest {
         MemorySocket recovered = new MemorySocket();
         sockets.add(recovered);
         invoke(source, "rejoin", new Class<?>[]{Socket.class}, recovered);
+        awaitWrites();
+        assertFalse((Boolean) field(clientType, "connectionFailed").get(source));
+        assertTrue("Replay must exercise more than one live write queue",
+                recovered.bytes.size() > TcpServer.MAX_PENDING_CLIENT_WRITE_BYTES);
         DataInputStream frames = new DataInputStream(new ByteArrayInputStream(recovered.bytes.toByteArray()));
         for (int id = 1; id <= 128; id++) {
             String wire = frames.readUTF();
@@ -646,6 +652,11 @@ public class PowerupNetworkRegressionTest {
         JSONObject message = new JSONObject().put(TcpServer.JSON_POWERUP_SCAN, mask)
                 .put(TcpServer.JSON_POWERUP_LIFE, life).put(TcpServer.JSON_ROUND_TOKEN, token).put("source", 3);
         invoke(parser, "parsePlayerInfo", new Class<?>[]{String.class, clientType}, message.toString(), source);
+        awaitWrites();
+    }
+
+    private void awaitWrites() throws Exception {
+        invoke(server, "awaitClientWrites", new Class<?>[]{long.class}, 5000L);
     }
 
     private void receive(JSONObject frame) throws Exception {
@@ -660,6 +671,7 @@ public class PowerupNetworkRegressionTest {
     }
 
     private JSONObject lastFrame(int socket) throws Exception {
+        awaitWrites();
         DataInputStream messages = new DataInputStream(new ByteArrayInputStream(sockets.get(socket).bytes.toByteArray()));
         String last = null;
         while (messages.available() > 0) last = messages.readUTF();

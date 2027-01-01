@@ -278,6 +278,21 @@ on all phones and Wi-Fi enabled on the phones within hub range. No phone-to-phon
 pairing or confirmation is required on the tested LG Android 5.1.1 phones. The
 app keeps these connections alive in the background.
 
+In the development build, each phone sends its relay heartbeat toward the
+host. The host heartbeat still reaches the whole group. Heartbeats carry
+recent native UDP receipts in each direction. A phone with working Wi-Fi
+keeps its buddy available while routine state and GPS use the native path.
+If only one direction fails, the relay can fill that gap independently.
+Older peers that provide no receipt keep getting relay coverage.
+
+A phone outside Wi-Fi range sends its own periodic snapshot to the host and
+receives one consolidated host snapshot per tick. If host ticks disappear,
+phones resume peer broadcasts. Combat events and their acknowledgements take
+priority over queued state and GPS, including during a handoff. Repeated
+event snapshots such as votes and departures bypass the periodic filter.
+These changes apply to the Bluetooth Classic relay and its Wi-Fi connection
+to the host. The guns' BLE connections are unchanged.
+
 An active phone lobby keeps its Wi-Fi performance and multicast locks between
 rounds; passive invitation listening holds only the multicast lock. Leaving or
 stopping releases both. UDP discovery safely restarts if a new join arrives

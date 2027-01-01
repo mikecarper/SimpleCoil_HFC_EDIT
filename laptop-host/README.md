@@ -239,6 +239,13 @@ Bluetooth on all phones. Version 1.40 removes automatic Wi-Fi Direct invitations
 the tested LG Android 5.1.1 phones need no pairing confirmation for this fallback.
 The laptop also disables Wi-Fi Direct preparation on admitted 1.39 phones.
 The laptop listens for game relays on TCP 17514 (the configured game TCP port + 4).
+The development host uses the relay heartbeat to track native UDP reception
+separately for each direction. It mirrors a periodic state or GPS batch once
+per phone needing it, even when native Wi-Fi sends both broadcast and unicast
+copies. Phone heartbeats travel toward the host. The host heartbeat reaches
+all admitted phones over the available paths. Use the matching development
+phone build for both sides of this optimization. Old protocol-31 clients do
+not confirm native reception, so the host keeps their relay fallback active.
 Phones retain their admitted logical addresses and identities across radio loss.
 The host reserves a disconnected relay player's seat while it reconnects; an
 explicit Leave releases that seat. Disconnected phones are marked offline.
