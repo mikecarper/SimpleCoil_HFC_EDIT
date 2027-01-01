@@ -398,6 +398,9 @@ public class TcpServerRegressionTest {
 
         Object falseFlagDuplicate = client(3, 0);
         Socket falseFlagDuplicateSocket = (Socket) get(falseFlagDuplicate, "clientSocket");
+        // Exercise duplicate registration in the lobby, before live-join
+        // admission requires a matching frozen round roster.
+        Globals.getInstance().mGameState = Globals.GAME_STATE_NONE;
         parse(falseFlagDuplicate, new JSONObject().put(TcpServer.JSON_PLAYERID, 1)
                 .put(TcpServer.JSON_PLAYERNAME, "Duplicate")
                 .put(TcpServer.JSON_REJOIN, false));
@@ -780,6 +783,7 @@ public class TcpServerRegressionTest {
         invoke(existing, "close", new Class<?>[0]);
         Object replacement = client(2, 0);
         Socket newSocket = (Socket) get(replacement, "clientSocket");
+        set(server, "keepListening", true);
         register(replacement, 1, true);
         assertSame(existing, clients.get(1));
         assertFalse(clients.containsKey(2));
@@ -835,6 +839,7 @@ public class TcpServerRegressionTest {
         set(server, "keepListening", true);
         server.endGame();
         assertTrue(server.roundEnded.await(3, TimeUnit.SECONDS));
+        awaitClientWrites();
         DataInputStream frames = new DataInputStream(new ByteArrayInputStream(output.toByteArray()));
         assertDepartedScore(readScoreboard(frames));
         assertEquals(TcpServer.TCPMESSAGE_PREFIX + TcpServer.TCPPREFIX_MESG + NetMsg.NETMSG_ENDGAME,
@@ -994,7 +999,22 @@ public class TcpServerRegressionTest {
         return (ByteArrayOutputStream) ((Socket) get(player, "clientSocket")).getOutputStream();
     }
 
+    // Enqueue and completion happen on different threads. Wait for the real
+    // bounded writer, including a failed write, before inspecting its result.
+    private void awaitClientWrites() throws Exception {
+        Method wait = TcpServer.class.getDeclaredMethod("awaitClientWrites", long.class);
+        wait.setAccessible(true);
+        wait.invoke(server, 3000L);
+        for (Object client : clients.values()) {
+            synchronized (client) {
+                assertFalse((Boolean) get(client, "writing"));
+                assertTrue(((Queue<?>) get(client, "outbound")).isEmpty());
+            }
+        }
+    }
+
     private JSONArray readScoreboard(ByteArrayOutputStream output) throws Exception {
+        awaitClientWrites();
         return readScoreboard(new DataInputStream(new ByteArrayInputStream(output.toByteArray())));
     }
 
@@ -1027,13 +1047,17 @@ public class TcpServerRegressionTest {
         invoke(player, "close", new Class<?>[0]);
         queue(player, "first event");
         queue(player, "second event");
+        set(server, "keepListening", true);
         invoke(player, "rejoin", new Class<?>[]{Socket.class}, new MemorySocket(2, new OutputStream() {
             @Override public void write(int value) throws IOException { throw new IOException("Link lost"); }
         }));
+        awaitClientWrites();
+        assertTrue((Boolean) get(player, "connectionFailed"));
         assertEquals(2, ((Queue<?>) get(player, "messageQueue")).size());
 
         ByteArrayOutputStream delivered = new ByteArrayOutputStream();
         invoke(player, "rejoin", new Class<?>[]{Socket.class}, new MemorySocket(3, delivered));
+        awaitClientWrites();
         DataInputStream messages = new DataInputStream(new ByteArrayInputStream(delivered.toByteArray()));
         assertEquals("first event", messages.readUTF());
         assertEquals("second event", messages.readUTF());
@@ -1096,8 +1120,11 @@ public class TcpServerRegressionTest {
         Globals.getInstance().mGameState = Globals.GAME_STATE_NONE;
         Object failed = client(1, 1);
         Object other = client(2, 0);
+        set(server, "keepListening", true);
         failNextWrite(failed);
         queue(failed, "event");
+        awaitClientWrites();
+        assertTrue((Boolean) get(failed, "connectionFailed"));
         eliminate(other, 1);
         assertFalse(clients.containsKey(1));
         assertFalse(Globals.getInstance().mTeamPlayerNameMap.containsKey((byte) 1));
@@ -1111,8 +1138,11 @@ public class TcpServerRegressionTest {
         set(failed, "points", 7);
         set(failed, "eliminated", 3);
         int updatesBeforeFailure = server.playerUpdates;
+        set(server, "keepListening", true);
         failNextWrite(failed);
         queue(failed, "event");
+        awaitClientWrites();
+        assertTrue((Boolean) get(failed, "connectionFailed"));
         eliminate(other, 1);
         assertSame(failed, clients.get(1));
         assertEquals(7, server.getScore((byte) 1).points);

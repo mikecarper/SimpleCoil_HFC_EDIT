@@ -1,6 +1,7 @@
 package com.simplecoil.laptophost;
 
 import com.simplecoil.protocol.GpsOffset;
+import com.simplecoil.protocol.GpsDelta;
 import com.simplecoil.protocol.GameStartCountdown;
 import com.simplecoil.protocol.Powerups;
 
@@ -536,6 +537,39 @@ public final class LaptopHostProtocolSmokeTest {
                 require(jsonNumber(currentPlayerState(state, 1), "gpsAgeMs") >= 20000
                                 && !Double.isFinite(jsonNumber(currentPlayerState(state, 1), "latitude")),
                         "an already stale measurement was renewed into a current marker");
+                require(first.lastRoster.contains("\"udpgps\":true"), "host did not advertise UDP GPS");
+                second.send(JSON_PREFIX + "{\"udpgps\":true,\"roundtoken\":\"" + token + "\"}");
+                require(second.readUntil(frame -> frame.contains("\"gpsreveals\":0")) != null,
+                        "GPS delivery did not switch to UDP");
+                first.sendMotion(token, origin, 101, 1400, -1700);
+                double[] moved = origin.decode(1400, -1700);
+                require(waitForDashboard(value -> closeTo(jsonNumber(currentPlayerState(value, 1),
+                        "latitude"), moved[0])) != null, "UDP motion did not reach the operator map");
+                require(!second.receivesFor(frame -> gpsFrameContainsPlayer(frame, 1)
+                        && frame.contains("\"gpsn\":1400"), 600), "UDP position was echoed over TCP");
+                first.sendMotion(token, origin, 100, 1000, 10);
+                first.sendMotion(UUID.randomUUID().toString(), origin, 102, 1500, 10);
+                first.sendMotion(token, GpsOffset.create(48, -122), 103, 1600, 10);
+                first.sendStateGossip(token, 95, 20, 4, origin, 12, 34);
+                require(first.receivesAuthorityState(token, 95, 20), "GPS ordering interfered with combat");
+                state = get("/api/state");
+                require(closeTo(jsonNumber(currentPlayerState(state, 1), "latitude"), moved[0]),
+                        "older or foreign GPS replaced the newest motion");
+                int trail = state.indexOf("\"trail\":[", state.indexOf(currentPlayerState(state, 1)));
+                require(trail >= 0 && state.substring(trail, state.indexOf(']', trail))
+                        .contains("\"latitude\":" + moved[0]), "UDP trail missing");
+                second.send(JSON_PREFIX + "{\"telemetry\":\"hit\",\"attacker\":1}");
+                require(waitForDashboard(value -> value.contains("\"shooterLatitude\":" + moved[0])) != null,
+                        "laser did not use the UDP shooter location");
+                first.send(JSON_PREFIX + "{\"gpslatitude\":47.8,\"gpslongitude\":-122.3}");
+                require(second.readUntil(frame -> gpsFrameContainsPlayer(frame, 1)
+                        && frame.contains("\"gpslatitude\":47.8") && !frame.contains("gpsfullupdate")) != null,
+                        "out-of-range fix did not use incremental TCP fallback");
+                first.sendMotion(token, origin, 104, 1510, 0);
+                second.send(JSON_PREFIX + "{\"udpgps\":false,\"roundtoken\":\"" + token + "\"}");
+                require(second.readUntil(frame -> gpsFrameContainsPlayer(frame, 1)
+                        && frame.contains("\"gpsn\":1510")) != null,
+                        "a receiver missing UDP could not recover the current map over TCP");
             }
         } finally {
             host.destroy();
@@ -2651,6 +2685,13 @@ public final class LaptopHostProtocolSmokeTest {
             byte[] payload = packet.array();
             udp.send(new DatagramPacket(payload, payload.length,
                     InetAddress.getByName("127.0.0.1"), UDP_PORT));
+        }
+
+        void sendMotion(String token, GpsOffset origin, long sequence, int north, int east)
+                throws IOException {
+            GpsDelta.Fix fix = new GpsDelta.Fix(playerID, seatGeneration, sequence, north, east, 1000);
+            byte[] bytes = GpsDelta.encode(UUID.fromString(token), origin, playerID, List.of(fix), 1020);
+            udp.send(new DatagramPacket(bytes, bytes.length, InetAddress.getByName("127.0.0.1"), UDP_PORT));
         }
 
         void sendCombat(String roundToken, long eventSequence, int eventType, int targetID)

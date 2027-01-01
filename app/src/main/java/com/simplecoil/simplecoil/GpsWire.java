@@ -12,6 +12,42 @@ final class GpsWire {
 
     private GpsWire() { }
 
+    // Receipt of an actual host tick is the downlink check. The local row
+    // echoed by that host independently confirms the phone-to-host path.
+    static final class Link {
+        volatile boolean supported;
+        private String round;
+        private long tickAt, echoedAt;
+        private java.net.InetAddress host;
+
+        synchronized void reset() {
+            round = null;
+            host = null;
+            tickAt = echoedAt = 0;
+        }
+
+        synchronized void tick(String token, java.net.InetAddress source, long now, int ownAgeSeconds) {
+            round = token;
+            host = source;
+            tickAt = now;
+            echoedAt = ownAgeSeconds < 0 ? Long.MIN_VALUE : now - ownAgeSeconds * 1000L;
+        }
+
+        synchronized String active(Globals g, long now) {
+            if (!supported || !g.mUseGPS || g.mGameState == Globals.GAME_STATE_NONE
+                    || g.mLocalLobbyBenched || host == null || !host.equals(g.mServerIP)
+                    || g.mGpsOffset == null || now < tickAt || now - tickAt > 3000
+                    || g.mRoundRoster != null && !g.mRoundRoster.token.equals(round)) return null;
+            return round;
+        }
+
+        synchronized boolean useUdpForFix(Globals g, long now, long fixAt, double lat, double lon) {
+            GpsOffset origin = g.mGpsOffset;
+            return active(g, now) != null && origin != null && origin.encode(lat, lon) != null
+                    && echoedAt >= fixAt - 3500;
+        }
+    }
+
     static void putOrigin(JSONObject message, GpsOffset origin) throws JSONException {
         message.put(ORIGIN, origin == null ? JSONObject.NULL : new JSONObject()
                 .put(TcpServer.JSON_GPSLATITUDE, origin.latitude)

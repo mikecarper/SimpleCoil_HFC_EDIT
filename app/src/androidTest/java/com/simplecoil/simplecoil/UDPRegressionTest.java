@@ -1,5 +1,6 @@
 package com.simplecoil.simplecoil;
 
+import com.simplecoil.protocol.GpsDelta;
 import android.content.Intent;
 import android.content.Context;
 import android.net.wifi.WifiManager;
@@ -123,6 +124,37 @@ public class UDPRegressionTest {
         globals.mEndGameVotes = originalEndVotes;
         globals.mEndGameVoteRequested = originalEndVoteRequested;
         clearPlayers();
+    }
+
+    @Test
+    public void gpsMotionAcceptsOnlyThisHostAndNewerStateCannotBeUndone() throws Exception {
+        register(teammate, 2);
+        register(enemy, 17);
+        Globals globals = Globals.getInstance();
+        globals.mUseGPS = true;
+        globals.mServerIP = enemy;
+        com.simplecoil.protocol.GpsOffset origin = com.simplecoil.protocol.GpsOffset.create(47.6, -122.1);
+        globals.mGpsOffset = origin;
+        service.startGame(false, PEER_ROUND_TOKEN);
+        long now = SystemClock.elapsedRealtime();
+        GpsDelta.Fix fix = new GpsDelta.Fix(2, 0, 5, 100, 10, now - 100);
+        byte[] data = GpsDelta.encode(java.util.UUID.fromString(PEER_ROUND_TOKEN), origin, 0,
+                Collections.singletonList(fix), now);
+        service.processGpsDelta(stranger, data, 0, data.length);
+        assertNull(globals.mGPSData.get((byte) 2));
+        service.processGpsDelta(enemy, data, 0, data.length);
+        Globals.GPSData saved = globals.mGPSData.get((byte) 2);
+        assertNotNull(saved);
+        assertEquals(origin.decode(100, 10)[0], saved.latitude, 0);
+        assertEquals(5, saved.ownerSequence);
+        long measuredAt = saved.fixElapsedMs;
+        service.processGpsDelta(enemy, data, 0, data.length);
+        assertEquals(measuredAt, saved.fixElapsedMs);
+        receiveState(enemy, gpsPacket(0, 1, gpsRow(2, 4, 0, 0, origin), origin));
+        assertEquals(origin.decode(100, 10)[0], globals.mGPSData.get((byte) 2).latitude, 0);
+        receiveState(enemy, gpsPacket(0, 2, gpsRow(2, 6, 0, 0, origin), origin));
+        service.processGpsDelta(enemy, data, 0, data.length);
+        assertEquals(origin.latitude, globals.mGPSData.get((byte) 2).latitude, 0);
     }
 
     @Test

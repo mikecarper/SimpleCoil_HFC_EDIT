@@ -7,7 +7,8 @@ Android app and their BLE laser-tag hardware.
 It speaks the protocol-31 TCP lobby, clock synchronization, GPS,
 score, respawn, grenade-pairing, and UDP discovery protocols. No Node, Python,
 database, cloud service, or internet connection is required.
-Use this host with the 1.60 phone app. The network protocol remains 31.
+The released 1.60 phone app uses the existing TCP map updates. The development
+phone build also supports UDP map updates. Both use network protocol 31.
 
 The map display bundles Leaflet and serves raster map tiles from the laptop.
 Nothing is fetched from the internet while a game is running. Player markers,
@@ -642,9 +643,15 @@ optional power-up/team-check-in QRs are independent of respawn scanning.
 The Android app requests GPS and network-location fixes every 250 ms while GPS
 mode is active. GPS remains the preferred source; the network provider can
 produce a useful initial location while a phone is acquiring satellites. The
-app forwards meaningful movement to a hosted game immediately. The laptop
-forwards changed positions at up to four updates per second and sends periodic
-complete snapshots to correct stale markers.
+development phone build reports changes of at least 0.5 m over UDP during
+gameplay, at most four times per second. The laptop combines pending fixes
+into one broadcast per game LAN, up to four times per second. A single phone
+update uses 49 bytes and a batch of all 32 players uses 421 bytes before
+transport headers. One-second state snapshots also carry positions.
+
+TCP handles setup, older clients and fallback when host ticks or an echoed
+position go missing. A phone receiving UDP map updates still receives
+out-of-area positions and temporary visibility changes over TCP.
 
 Protocol 31 shares a fixed lobby GPS origin alongside clock synchronization.
 The first fresh player fix establishes the laptop's origin. In-area updates
@@ -654,8 +661,9 @@ independently decodable after packet loss. Fixes outside the square retain
 full absolute coordinates over TCP. The host rejects invalid (0, 0) fixes
 and mismatched relative origins; zero offsets at a valid origin are accepted.
 The 2.5 cm figure describes encoding precision, not the phone's GPS accuracy.
-Stationary phones refresh fresh fixes every five seconds. Position updates retain
-the original measurement age; current map markers and new hit lines omit fixes
+Stationary phones resend a valid position every three seconds over UDP during
+play. The TCP location heartbeat remains five seconds. Position updates retain
+the original measurement age. Current map markers and new hit lines omit fixes
 older than 15 seconds, while historical trails remain visible.
 
 When a phone has a fresh GPS fix, SimpleCoil also uses its UTC timestamp as an

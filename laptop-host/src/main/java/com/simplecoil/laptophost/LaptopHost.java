@@ -18,6 +18,7 @@ package com.simplecoil.laptophost;
 
 import com.simplecoil.protocol.RoundRoster;
 import com.simplecoil.protocol.GpsOffset;
+import com.simplecoil.protocol.GpsDelta;
 import com.simplecoil.protocol.GameStartCountdown;
 import com.simplecoil.protocol.Powerups;
 import com.simplecoil.protocol.EventMode;
@@ -186,6 +187,8 @@ public final class LaptopHost {
     private final Map<Integer, Integer> grenadeOwners = new HashMap<>();
     private final Deque<LaserEvent> lasers = new ArrayDeque<>();
     private final Deque<GrenadeBurst> grenadeBursts = new ArrayDeque<>();
+    private final GpsDelta.Batch gpsBatch = new GpsDelta.Batch();
+    private final long[] gpsSequences = new long[MAX_PLAYERS + 1];
     private final StateRow[] gossipState = new StateRow[MAX_PLAYERS + 1];
     private final long[] gossipStateReceivedAt = new long[MAX_PLAYERS + 1];
     private final long[] lastGossipPacketSequence = new long[MAX_PLAYERS + 1];
@@ -268,7 +271,8 @@ public final class LaptopHost {
         }
     }
     private void dispatchGameDatagram(InetAddress source, byte[] payload, int offset, int length) {
-        if (CombatPacket.looksLike(payload, offset, length)) handleCombatEvent(source, payload, offset, length);
+        if (GpsDelta.matches(payload, offset, length)) handleGpsDelta(source, payload, offset, length);
+        else if (CombatPacket.looksLike(payload, offset, length)) handleCombatEvent(source, payload, offset, length);
         else if (StatePacket.looksLike(payload, offset, length)) handleStateGossip(source, payload, offset, length);
         else handleUdpDiscovery(source, new String(payload, offset, length, StandardCharsets.UTF_8));
     }
@@ -675,6 +679,86 @@ public final class LaptopHost {
         }
     }
 
+    private void handleGpsDelta(InetAddress source, byte[] payload, int offset, int length) {
+        long now = elapsedMillis();
+        GpsDelta packet = GpsDelta.decode(payload, offset, length, now);
+        if (packet == null || packet.sender == 0) return;
+        synchronized (stateLock) {
+            if (!config.useGps || !isRoundActiveLocked() || !packet.round.toString().equals(roundToken)
+                    || !packet.origin.sameOrigin(gpsOffset)) return;
+            Player player = players.get(packet.sender);
+            GpsDelta.Fix fix = packet.fixes.get(0);
+            if (player == null || !player.connected || player.benched() || !source.equals(player.address)
+                    || roundRoster == null || !roundRoster.accepts(player.id, fix.generation)
+                    || fix.sequence < gpsSequences[player.id] || now - fix.measuredAt > GPS_STALE_AFTER_MS)
+                return;
+            double[] coords = packet.origin.decode(fix.north, fix.east);
+            if (recordUdpGps(player, fix.sequence, coords[0], coords[1], fix.measuredAt))
+                gpsBatch.add(new GpsDelta.Fix(fix.id, fix.generation, fix.sequence,
+                        fix.north, fix.east, player.lastGpsAt));
+        }
+    }
+
+    // Only source-owned rows enter the operator map. A delayed state tick must
+    // not undo newer motion or renew a cached measurement on every heartbeat.
+    private boolean recordUdpGps(Player player, long sequence, double latitude, double longitude, long fixAt) {
+        if (!config.useGps || sequence < gpsSequences[player.id]
+                || !validCoordinates(longitude, latitude)) return false;
+        if (sequence == gpsSequences[player.id] && player.gpsFromUdp) {
+            if (player.latitude != latitude || player.longitude != longitude) return false;
+            fixAt = Math.min(fixAt, player.lastGpsAt);
+        } else if (fixAt + 1000 < player.lastGpsAt) return false;
+        gpsSequences[player.id] = sequence;
+        player.gpsDirty |= !player.gpsFromUdp || player.longitude != longitude || player.latitude != latitude;
+        player.gpsFromUdp = true;
+        player.longitude = longitude;
+        player.latitude = latitude;
+        player.lastGpsAt = fixAt;
+        player.addTrail(longitude, latitude, fixAt);
+        return true;
+    }
+
+    // On a laptop with both Wi-Fi and Ethernet, limited broadcast can use
+    // the wrong default route. Use the interface that accepted each phone.
+    private static InetAddress gpsBroadcastAddress(Socket socket) {
+        InetAddress local = socket.getLocalAddress();
+        if (!(local instanceof Inet4Address) || local.isLoopbackAddress()) return null;
+        try {
+            NetworkInterface network = NetworkInterface.getByInetAddress(local);
+            if (network != null)
+                for (InterfaceAddress address : network.getInterfaceAddresses())
+                    if (local.equals(address.getAddress())) return address.getBroadcast();
+        } catch (SocketException ignored) { }
+        return null;
+    }
+
+    private void broadcastGpsChanges() {
+        byte[] payload;
+        Set<InetAddress> destinations = new HashSet<>();
+        synchronized (stateLock) {
+            if (!isRoundActiveLocked() || roundToken == null || gpsOffset == null || !config.useGps) return;
+            long now = elapsedMillis();
+            List<GpsDelta.Fix> changes = gpsBatch.drain(now);
+            changes.removeIf(f -> roundRoster == null || !roundRoster.accepts(f.id, f.generation)
+                    || f.sequence < gpsSequences[f.id] || !players.containsKey(f.id)
+                    || !players.get(f.id).connected || players.get(f.id).benched());
+            if (changes.isEmpty()) return;
+            payload = GpsDelta.encode(UUID.fromString(roundToken), gpsOffset, 0, changes, now);
+            for (ClientConnection client : activeClients.values())
+                if (!client.lobbyBenched && client.gpsBroadcast != null)
+                    destinations.add(client.gpsBroadcast);
+        }
+        DatagramSocket socket = udpServer;
+        if (payload == null || socket == null || socket.isClosed()) return;
+        if (destinations.isEmpty())
+            destinations.add(com.simplecoil.protocol.RelayConfig.ipv4("255.255.255.255"));
+        for (InetAddress destination : destinations) {
+            try {
+                sendGameDatagram(socket, new DatagramPacket(payload, payload.length, destination, config.udpPort));
+            } catch (IOException ignored) { } // The one-second state tick repairs loss.
+        }
+    }
+
     private void handleStateGossip(InetAddress source, byte[] payload, int offset, int length) {
         StatePacket decoded = StatePacket.decode(payload, offset, length);
         if (decoded == null || decoded.networkVersion != NETWORK_VERSION || decoded.senderID <= 0
@@ -718,7 +802,12 @@ public final class LaptopHost {
                 }
                 gossipState[decoded.senderID] = mergeObservedCombatLocked(
                         decoded.senderID, owned);
-                gossipStateReceivedAt[decoded.senderID] = elapsedMillis();
+                long now = elapsedMillis();
+                gossipStateReceivedAt[decoded.senderID] = now;
+                if ((owned.flags & StatePacket.FLAG_GPS_VALID) != 0
+                        && owned.gpsAgeSeconds * 1000L <= GPS_STALE_AFTER_MS)
+                    recordUdpGps(player, owned.ownerSequence, owned.latitude, owned.longitude,
+                            now - owned.gpsAgeSeconds * 1000L);
                 if (roundRoster != null) roundRoster.update(decoded.senderID, owned.generation,
                         player.kills, player.deaths, owned.ctfCaptures,
                         (owned.flags & StatePacket.FLAG_INFECTED) != 0);
@@ -908,6 +997,16 @@ public final class LaptopHost {
         }
         if (json.containsKey("powerupscan")) {
             handlePowerupScan(client, json);
+            return;
+        }
+        if (json.get(GpsDelta.CAPABILITY) instanceof Boolean && !json.containsKey("playername")) {
+            synchronized (stateLock) {
+                if (isRoundActiveLocked() && roundToken != null && roundToken.equals(json.get("roundtoken"))
+                        && playerForClientLocked(client) != null) {
+                    client.gpsDelivery.select(roundToken, Boolean.TRUE.equals(json.get(GpsDelta.CAPABILITY)));
+                    gpsVisibilityRefreshPlayers.add(client.playerID);
+                }
+            }
             return;
         }
         if (json.containsKey("endvote")) {
@@ -1200,6 +1299,8 @@ public final class LaptopHost {
                 gpsOffset = GpsOffset.create(latitude, longitude);
                 originChosen = true;
             }
+            player.gpsFromUdp = false;
+            gpsBatch.remove(player.id);
             player.longitude = longitude;
             player.latitude = latitude;
             // A valid phone fix can predate this host process. Negative sample
@@ -1470,6 +1571,8 @@ public final class LaptopHost {
                 gossipState[requestedID] = new StateRow(1 | (joined.infected ? 8 : 0), 1, 0,
                         2, 0, 0, 0, joined.kills, joined.deaths, 0, 0, 0, 0, 0, 0, 0, joined.captures)
                         .withGeneration(joined.generation, 0);
+                gpsBatch.remove(requestedID);
+                gpsSequences[requestedID] = 0;
                 lastGossipPacketSequence[requestedID] = observedCombatSequence[requestedID] = 0;
                 clearEnemyGpsRevealsForPlayerLocked(requestedID);
                 endVotes &= ~(1L << (requestedID - 1));
@@ -1629,6 +1732,8 @@ public final class LaptopHost {
             powerupAuthority.resetPlayer(previous.id);
             gossipState[previous.id] = null;
             gossipStateReceivedAt[previous.id] = 0;
+            gpsBatch.remove(previous.id);
+            gpsSequences[previous.id] = 0;
             lastGossipPacketSequence[previous.id] = observedCombatSequence[previous.id] = 0;
             observedCombatType[previous.id] = observedCombatTarget[previous.id] = 0;
             removed = true;
@@ -1847,6 +1952,8 @@ public final class LaptopHost {
             for (int playerID = 0; playerID <= MAX_PLAYERS; playerID++) {
                 gossipState[playerID] = null;
                 gossipStateReceivedAt[playerID] = 0;
+                gpsBatch.remove(playerID);
+                gpsSequences[playerID] = 0;
                 lastGossipPacketSequence[playerID] = 0;
                 observedCombatSequence[playerID] = 0;
                 observedCombatType[playerID] = 0;
@@ -2321,6 +2428,7 @@ public final class LaptopHost {
     }
 
     private void publishGps() {
+        broadcastGpsChanges();
         List<Position> changedPositions = new ArrayList<>();
         List<Position> fullSnapshot = new ArrayList<>();
         List<ClientConnection> recipients;
@@ -2340,7 +2448,7 @@ public final class LaptopHost {
                         || now - player.lastGpsAt > GPS_STALE_AFTER_MS)
                     continue;
                 Position position = new Position(player.id, teamFor(player.id), player.longitude,
-                        player.latitude, player.lastGpsAt);
+                        player.latitude, player.lastGpsAt, player.gpsFromUdp);
                 fullSnapshot.add(position);
                 if (player.gpsDirty || fullUpdate)
                     changedPositions.add(position);
@@ -2356,6 +2464,9 @@ public final class LaptopHost {
             int recipientTeam = teamFor(client.playerID);
             final Set<Integer> revealedEnemies;
             final boolean recipientFullUpdate;
+            final boolean udp;
+            long mask = 0;
+            String visibilityToken = null;
             synchronized (stateLock) {
                 if (roundState == RoundState.LOBBY && !client.clockReady
                         && !(client.socket instanceof com.simplecoil.protocol.RelayMesh.VirtualSocket)) {
@@ -2369,10 +2480,17 @@ public final class LaptopHost {
                 Map<Integer, Long> reveals = enemyGpsRevealUntil.get(client.playerID);
                 revealedEnemies = reveals == null ? Collections.emptySet() : new HashSet<>(reveals.keySet());
                 recipientFullUpdate = gpsVisibilityRefreshPlayers.remove(client.playerID) || fullUpdate;
+                udp = isRoundActiveLocked() && client.gpsDelivery.usesUdp(roundToken);
+                for (int enemy : revealedEnemies) mask |= 1L << (enemy - 1);
+                if (isRoundActiveLocked() && client.gpsDelivery.negotiated(roundToken)
+                        && client.gpsDelivery.changed(mask)) visibilityToken = roundToken;
             }
+            if (visibilityToken != null)
+                client.send(jsonFrame(mapOf(GpsDelta.REVEALS, mask, "roundtoken", visibilityToken)));
             List<Position> source = recipientFullUpdate ? fullSnapshot : changedPositions;
             List<Object> updates = new ArrayList<>();
             for (Position position : source) {
+                if (udp && position.fromUdp) continue;
                 long ageMs = elapsedMillis() - position.fixAt;
                 if (ageMs < 0 || ageMs > GPS_STALE_AFTER_MS) continue;
                 if (config.gpsMode == GpsMode.TEAMMATE && config.gameMode != GameMode.FFA
@@ -2385,12 +2503,12 @@ public final class LaptopHost {
                 update.put("gpsage", ageMs);
                 updates.add(update);
             }
-            if (updates.isEmpty() && !recipientFullUpdate)
+            if (updates.isEmpty() && (udp || !recipientFullUpdate))
                 continue;
             Map<String, Object> payload = new LinkedHashMap<>();
             payload.put("gpsupdate", updates);
             payload.put("gpsoffset", gpsOriginMap(origin));
-            if (recipientFullUpdate)
+            if (recipientFullUpdate && !udp)
                 payload.put("gpsfullupdate", true);
             client.send(jsonFrame(payload));
         }
@@ -2488,6 +2606,7 @@ public final class LaptopHost {
             String relay = relayConfigurationLocked();
             if (relay != null) game.put(com.simplecoil.protocol.RelayConfig.WIRE, relay);
             game.put("gpsoffset", gpsOriginMap(gpsOffset));
+            game.put(GpsDelta.CAPABILITY, true);
             game.put("lobbyplaying", isRoundActiveLocked());
             game.put("hostkind", "L");
             game.put("hostage", Math.min(365L * 24 * 60 * 60 * 1000, elapsedMillis()));
@@ -3131,6 +3250,8 @@ public final class LaptopHost {
         private volatile boolean closed;
         private volatile boolean left;
         private volatile int playerID;
+        private final InetAddress gpsBroadcast;
+        private final GpsDelta.Delivery gpsDelivery = new GpsDelta.Delivery();
         private volatile boolean clockReady;
         // Guarded by stateLock. A deferred roster also carries current settings.
         private boolean initialRosterSent, rosterPending;
@@ -3143,6 +3264,7 @@ public final class LaptopHost {
 
         ClientConnection(Socket socket, int clientID) throws IOException {
             this.socket = socket;
+            this.gpsBroadcast = gpsBroadcastAddress(socket);
             this.clientID = clientID;
             input = new DataInputStream(socket.getInputStream());
             output = new DataOutputStream(new BufferedOutputStream(socket.getOutputStream()));
@@ -3327,7 +3449,10 @@ public final class LaptopHost {
         final double latitude;
         final long fixAt;
 
-        Position(int playerID, int team, double longitude, double latitude, long fixAt) {
+        final boolean fromUdp;
+
+        Position(int playerID, int team, double longitude, double latitude, long fixAt, boolean fromUdp) {
+            this.fromUdp = fromUdp;
             this.playerID = playerID;
             this.team = team;
             this.longitude = longitude;
@@ -3407,6 +3532,7 @@ public final class LaptopHost {
         Settings settings;
         double longitude = Double.NaN;
         double latitude = Double.NaN;
+        boolean gpsFromUdp;
         long lastGpsAt = Long.MIN_VALUE;
         long lastGrenadeHitAt;
         int lastGrenadeOwnerID;

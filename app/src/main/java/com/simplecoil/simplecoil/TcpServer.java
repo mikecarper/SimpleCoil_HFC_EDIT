@@ -18,6 +18,7 @@ package com.simplecoil.simplecoil;
 
 import com.simplecoil.protocol.RoundRoster;
 import com.simplecoil.protocol.GpsOffset;
+import com.simplecoil.protocol.GpsDelta;
 import com.simplecoil.protocol.GameStartCountdown;
 import com.simplecoil.protocol.Powerups;
 
@@ -394,8 +395,27 @@ public class TcpServer extends Service {
         @Override public void onReceive(Context context, Intent intent) {
             if (!mIsDedicated && keepListening) {
                 Globals.LocalGpsFix fix = Globals.getInstance().mLocalGpsFix;
-                if (fix != null && Globals.isFreshGpsFix(fix.elapsedMs, SystemClock.elapsedRealtime()))
-                    considerGpsOrigin(fix.latitude, fix.longitude);
+                Globals globals = Globals.getInstance();
+                byte id = globals.mPlayerID;
+                if (fix == null || !Globals.isFreshGpsFix(fix.elapsedMs, SystemClock.elapsedRealtime())
+                        || !Globals.isValidCoordinates(fix.longitude, fix.latitude)) return;
+                considerGpsOrigin(fix.latitude, fix.longitude);
+                if (id <= 0 || !Globals.isValidPlayerID(id) || !globals.mUseGPS) return;
+                // Legacy clients and out-of-area fixes still need the host's
+                // own location. A playing host has no TCP connection to itself.
+                Globals.getmGPSDataSemaphore();
+                try {
+                    Globals.GPSData gps = new Globals.GPSData();
+                    gps.latitude = fix.latitude;
+                    gps.longitude = fix.longitude;
+                    gps.fixElapsedMs = fix.elapsedMs;
+                    gps.team = globals.calcNetworkTeam(id);
+                    gps.serverDirty = true;
+                    GpsOffset origin = globals.mGpsOffset;
+                    gps.fromPeerState = globals.mGameState != Globals.GAME_STATE_NONE
+                            && origin != null && origin.encode(fix.latitude, fix.longitude) != null;
+                    globals.mGPSData.put(id, gps);
+                } finally { globals.mGPSDataSemaphore.release(); }
             }
         }
     };
@@ -428,12 +448,14 @@ public class TcpServer extends Service {
             gps.latitude = latitude;
             gps.team = client.getNetworkTeam();
             gps.hasUpdate = true;
+            gps.serverDirty = true;
             gps.fromPeerState = false;
             gps.fixElapsedMs = SystemClock.elapsedRealtime() - ageMs;
         } finally {
             globals.mGPSDataSemaphore.release();
         }
         considerGpsOrigin(latitude, longitude);
+        if (!mIsDedicated) sendBroadcast(new Intent(NetMsg.NETMSG_GPSDATAUPDATE));
     }
 
     @Override
@@ -518,7 +540,11 @@ public class TcpServer extends Service {
         final double latitude;
         final long fixElapsedMs;
 
-        GPSUpdate(byte playerID, int team, double longitude, double latitude, long fixElapsedMs) {
+        final boolean fromUdp;
+
+        GPSUpdate(byte playerID, int team, double longitude, double latitude, long fixElapsedMs,
+                  boolean fromUdp) {
+            this.fromUdp = fromUdp;
             this.playerID = playerID;
             this.team = team;
             this.longitude = longitude;
@@ -2316,6 +2342,7 @@ public class TcpServer extends Service {
             if (liveRoster != null && liveRoster.token.equals(mRoundToken))
                 game.put(LiveJoin.ROSTER, liveRoster.encode());
             game.put(JSON_PLAYERS, players);
+            game.put(GpsDelta.CAPABILITY, true);
             String relayConfig = relayConfiguration();
             if (relayConfig != null) game.put(com.simplecoil.protocol.RelayConfig.WIRE, relayConfig);
             GpsWire.putOrigin(game, Globals.getInstance().mGpsOffset);
@@ -2510,14 +2537,43 @@ public class TcpServer extends Service {
                 }
                 final Set<Byte> revealedEnemyIDs;
                 final boolean recipientFullUpdate;
+                boolean udp;
+                long mask = 0;
+                String visibilityToken = null;
                 synchronized (mServerStateLock) {
                     Map<Byte, Long> reveals = mEnemyGPSRevealUntil.get(recipient.playerID);
                     revealedEnemyIDs = !teamOnly || reveals == null ? new HashSet<>()
                             : new HashSet<>(reveals.keySet());
                     boolean visibilityRefresh = mGPSVisibilityRefreshPlayers.remove(recipient.playerID);
                     recipientFullUpdate = fullUpdate || visibilityRefresh;
+                    GpsDelta.Delivery delivery = recipient.client.gpsDelivery;
+                    udp = delivery.usesUdp(mRoundToken);
+                    for (byte enemy : revealedEnemyIDs) mask |= 1L << (enemy - 1);
+                    if (delivery.negotiated(mRoundToken) && delivery.changed(mask))
+                        visibilityToken = mRoundToken;
+                }
+                if (visibilityToken != null) {
+                    try {
+                        JSONObject control = new JSONObject().put(GpsDelta.REVEALS, mask)
+                                .put(JSON_ROUND_TOKEN, visibilityToken);
+                        recipient.client.sendTCPMessage(TCPMESSAGE_PREFIX + TCPPREFIX_JSON + control, false);
+                    } catch (JSONException e) {
+                        Log.w(TAG, "Cannot encode GPS visibility", e);
+                    }
                 }
                 int recipientTeam = teamOnly ? recipient.team : SEND_ALL;
+                if (udp) {
+                    // Exceptions are incremental. A full TCP replacement would
+                    // remove the in-range players already delivered over UDP.
+                    List<GPSUpdate> fallback = new ArrayList<>();
+                    for (GPSUpdate update : recipientFullUpdate ? fullSnapshot : changedUpdates)
+                        if (!update.fromUdp) fallback.add(update);
+                    if (!fallback.isEmpty()) {
+                        String frame = createGPSMessage(fallback, false, recipientTeam, revealedEnemyIDs);
+                        if (frame != null) recipient.client.sendTCPMessage(frame, false);
+                    }
+                    continue;
+                }
                 String message;
                 // The ordinary teammate-only case is identical for a team, so retain the
                 // compact one-frame-per-team behavior. A temporary enemy reveal is team-wide.
@@ -2549,6 +2605,12 @@ public class TcpServer extends Service {
         long expiresAt = SystemClock.elapsedRealtime() + HIT_ENEMY_GPS_REVEAL_MS;
         int firstTeam = Globals.getInstance().calcNetworkTeam(firstPlayerID);
         int secondTeam = Globals.getInstance().calcNetworkTeam(secondPlayerID);
+        byte local = Globals.getInstance().mPlayerID;
+        if (!mIsDedicated && local > 0) {
+            int team = Globals.getInstance().calcNetworkTeam(local);
+            if (team == firstTeam) grantEnemyGPSRevealLocked(local, secondPlayerID, expiresAt);
+            else if (team == secondTeam) grantEnemyGPSRevealLocked(local, firstPlayerID, expiresAt);
+        }
         Map<Integer, ClientData> clients = mClientData;
         if (clients == null)
             return;
@@ -2658,6 +2720,17 @@ public class TcpServer extends Service {
                                 return;
                             gpsMode = Globals.getInstance().mGPSMode;
                             expireEnemyGPSRevealsLocked(SystemClock.elapsedRealtime());
+                            Globals globals = Globals.getInstance();
+                            if (!mIsDedicated && globals.mPlayerID > 0
+                                    && mGPSVisibilityRefreshPlayers.remove(globals.mPlayerID)) {
+                                Map<Byte, Long> reveals = mEnemyGPSRevealUntil.get(globals.mPlayerID);
+                                long mask = 0;
+                                if (reveals != null)
+                                    for (byte enemy : reveals.keySet()) mask |= 1L << (enemy - 1);
+                                globals.mGpsReveals = mask;
+                                sendBroadcast(new Intent(NetMsg.NETMSG_GPSDATAUPDATE)
+                                        .putExtra(GpsDelta.REVEALS, true));
+                            }
                             if (Globals.getInstance().mGPSData != null) {
                                 Iterator<Map.Entry<Byte, Globals.GPSData>> locations =
                                         Globals.getInstance().mGPSData.entrySet().iterator();
@@ -2681,14 +2754,14 @@ public class TcpServer extends Service {
                                         // lobby game-mode change; use the current layout.
                                         GPSUpdate update = new GPSUpdate(playerID,
                                                 Globals.getInstance().calcNetworkTeam(playerID),
-                                                gps.longitude, gps.latitude, gps.fixElapsedMs);
+                                                gps.longitude, gps.latitude, gps.fixElapsedMs, gps.fromPeerState);
                                         fullSnapshot.add(update);
-                                        if (gps.hasUpdate || fullUpdate)
+                                        if (gps.serverDirty || fullUpdate)
                                             updates.add(update);
                                     }
                                     // Invalid or stale entries must not make every periodic
                                     // tick reattempt the same unusable update.
-                                    gps.hasUpdate = false;
+                                    gps.serverDirty = false;
                                 }
                             }
                         }
@@ -2700,7 +2773,8 @@ public class TcpServer extends Service {
                     // defer bulk data while a lobby phone calibrates its clock.
                     if (gpsMode != Globals.GPS_DISABLED && (!updates.isEmpty() || fullUpdate
                             || hasPendingGPSVisibilityRefresh())) {
-                        if (gpsMode == Globals.GPS_TEAMMATE
+                        if (Globals.getInstance().mGameState != Globals.GAME_STATE_NONE
+                                || gpsMode == Globals.GPS_TEAMMATE
                                 && Globals.getInstance().mGameMode != Globals.GAME_MODE_FFA
                                 || hasCalibratingLobbyPlayers() || hasPendingGPSVisibilityRefresh()) {
                             sendGPSUpdates(updates, fullSnapshot, fullUpdate);
@@ -3765,6 +3839,7 @@ public class TcpServer extends Service {
         // Dedicated-host state: only a server-observed death may be revived.
         private volatile boolean awaitingRespawn;
         private volatile boolean analyticsCapable;
+        private final GpsDelta.Delivery gpsDelivery = new GpsDelta.Delivery();
 
         private int getNetworkTeam() {
             // The host can change the game mode after players have joined the lobby.
@@ -4467,6 +4542,16 @@ public class TcpServer extends Service {
                     }
                 } catch (JSONException e) {
                     Log.w(TAG, "Ignoring invalid clock synchronization request", e);
+                }
+                return;
+            }
+            if (player.opt(GpsDelta.CAPABILITY) instanceof Boolean && !player.has(JSON_PLAYERNAME)) {
+                synchronized (mServerStateLock) {
+                    if (client.mPlayerID > 0 && !client.lobbyBenched && mRoundToken != null
+                            && mRoundToken.equals(player.optString(JSON_ROUND_TOKEN))) {
+                        client.gpsDelivery.select(mRoundToken, player.optBoolean(GpsDelta.CAPABILITY));
+                        mGPSVisibilityRefreshPlayers.add(client.mPlayerID);
+                    }
                 }
                 return;
             }

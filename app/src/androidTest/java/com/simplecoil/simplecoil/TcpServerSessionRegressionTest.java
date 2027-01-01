@@ -560,9 +560,11 @@ public class TcpServerSessionRegressionTest {
         assertNull(get(server, "mGPSRunnable"));
         Globals.GPSData gps = new Globals.GPSData();
         gps.hasUpdate = true;
+        gps.serverDirty = true;
         Globals.getInstance().mGPSData.put((byte) 1, gps);
         InstrumentationRegistry.getInstrumentation().runOnMainSync(pending);
-        assertTrue("Stale callback consumed another session's GPS update", gps.hasUpdate);
+        assertTrue("Stale callback consumed another session's GPS update", gps.serverDirty);
+        assertTrue(gps.hasUpdate);
         assertNull(get(server, "mGPSRunnable"));
     }
 
@@ -594,7 +596,9 @@ public class TcpServerSessionRegressionTest {
             location.latitude = 20;
             location.fixElapsedMs = SystemClock.elapsedRealtime();
             location.team = 1; // Player 10's old team in a two-team lobby.
-            location.hasUpdate = true;
+            // The local map has already drawn the marker.
+            location.hasUpdate = false;
+            location.serverDirty = true;
             Globals.getInstance().mGPSData.put((byte) 10, location);
             set(server, "keepListening", true);
             InstrumentationRegistry.getInstrumentation().runOnMainSync(server::sendGPSData);
@@ -641,6 +645,7 @@ public class TcpServerSessionRegressionTest {
         location.latitude = 20;
         location.fixElapsedMs = SystemClock.elapsedRealtime();
         location.hasUpdate = false;
+        location.serverDirty = false;
         Globals.getInstance().mGPSData.put((byte) 2, location);
         set(server, "mGPSIntervalCount", 20);
         InstrumentationRegistry.getInstrumentation().runOnMainSync(update);
@@ -734,7 +739,9 @@ public class TcpServerSessionRegressionTest {
         assertTrue((boolean) get(server, "mGPSRunning"));
         InstrumentationRegistry.getInstrumentation().runOnMainSync(replacement[0]);
         assertEquals(1, server.messages.size());
-        assertFalse(Globals.getInstance().mGPSData.get((byte) 2).hasUpdate);
+        assertFalse(Globals.getInstance().mGPSData.get((byte) 2).serverDirty);
+        assertTrue("Publishing to clients consumed the host map update",
+                Globals.getInstance().mGPSData.get((byte) 2).hasUpdate);
     }
 
     private void assertWaitingGpsUpdateIsCancelled(CheckedAction cancel) throws Exception {
@@ -745,6 +752,7 @@ public class TcpServerSessionRegressionTest {
         location.latitude = 20;
         location.fixElapsedMs = SystemClock.elapsedRealtime();
         location.hasUpdate = true;
+        location.serverDirty = true;
         Semaphore locations = Globals.getInstance().mGPSDataSemaphore;
         CopyOnWriteArrayList<Throwable> failures = new CopyOnWriteArrayList<>();
         Thread worker = new Thread(update);
@@ -761,7 +769,8 @@ public class TcpServerSessionRegressionTest {
         }
         assertFalse("GPS callback did not finish", worker.isAlive());
         assertTrue("GPS callback crashed: " + failures, failures.isEmpty());
-        assertTrue("Cancelled callback consumed a pending location", location.hasUpdate);
+        assertTrue("Cancelled callback consumed a pending location", location.serverDirty);
+        assertTrue(location.hasUpdate);
         assertTrue("Cancelled callback published locations", server.messages.isEmpty());
         assertEquals(1, locations.availablePermits());
     }

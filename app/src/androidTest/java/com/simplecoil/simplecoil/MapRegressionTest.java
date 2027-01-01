@@ -205,6 +205,32 @@ public class MapRegressionTest {
     }
 
     @Test
+    public void temporaryRevealAndExpiryRedrawStationaryMarkers() {
+        scenario.onActivity(current -> {
+            Globals globals = Globals.getInstance();
+            long original = globals.mGpsReveals;
+            try {
+                showPlayers();
+                globals.mGPSMode = Globals.GPS_TEAMMATE;
+                globals.mGpsReveals = 0;
+                receive(new Intent(NetMsg.NETMSG_GPSSETTING));
+                assertNull(marker(17));
+                Intent change = new Intent(NetMsg.NETMSG_GPSDATAUPDATE)
+                        .putExtra(com.simplecoil.protocol.GpsDelta.REVEALS, true);
+                globals.mGpsReveals = 1L << 16;
+                receive(change);
+                assertNotNull(marker(17));
+                globals.mGpsReveals = 0;
+                receive(change);
+                assertNull(marker(17));
+                assertNotNull(marker(2));
+            } finally {
+                globals.mGpsReveals = original;
+            }
+        });
+    }
+
+    @Test
     public void allPlayersModeRestoresStationaryEnemiesImmediately() {
         scenario.onActivity(current -> {
             Globals.getInstance().mGPSMode = Globals.GPS_TEAMMATE;

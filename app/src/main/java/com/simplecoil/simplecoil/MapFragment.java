@@ -341,7 +341,7 @@ public class MapFragment extends GlobeMapFragment {
                     return;
                 if (intent.getBooleanExtra(NetMsg.INTENT_FULLUPDATE, false))
                     removeMissingPlayerMarkers();
-                insertPlayerMarkers(false);
+                insertPlayerMarkers(intent.getBooleanExtra(com.simplecoil.protocol.GpsDelta.REVEALS, false));
             } else if (action.equals(NetMsg.NETMSG_LISTPLAYERS) || action.equals(NetMsg.NETMSG_GPSSETTING)) {
                 if (action.equals(NetMsg.NETMSG_LISTPLAYERS))
                     updateBaseTileLayer();
@@ -613,7 +613,9 @@ public class MapFragment extends GlobeMapFragment {
                     if (Globals.getInstance().calcNetworkTeam(entry.getKey()) == currentTeam) {
                         player.image = teammate;
                         mPlayerMarkers[playerID] = mapControl.addScreenMarker(player, markerInfo, MaplyBaseController.ThreadMode.ThreadCurrent);
-                    } else if (Globals.getInstance().mGPSMode == Globals.GPS_ALL) {
+                    } else if (Globals.getInstance().mGPSMode == Globals.GPS_ALL
+                            || Globals.getInstance().mGameState != Globals.GAME_STATE_NONE
+                            && (Globals.getInstance().mGpsReveals & (1L << (playerID - 1))) != 0) {
                         player.image = enemy;
                         mPlayerMarkers[playerID] = mapControl.addScreenMarker(player, markerInfo, MaplyBaseController.ThreadMode.ThreadCurrent);
                     }

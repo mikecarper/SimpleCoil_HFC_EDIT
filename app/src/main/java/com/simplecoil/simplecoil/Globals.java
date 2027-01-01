@@ -582,6 +582,8 @@ public class Globals {
     public volatile Map<Byte, String> mTeamPlayerNameMap;
     public volatile Map<Byte, GPSData> mGPSData;
     public volatile GpsOffset mGpsOffset;
+    final GpsWire.Link mGpsLink = new GpsWire.Link();
+    volatile long mGpsReveals;
     public volatile LocalGpsFix mLocalGpsFix;
 
     public static final class LocalGpsFix {
@@ -939,8 +941,12 @@ public class Globals {
         double longitude = 0;
         int team = 0;
         boolean hasUpdate = false;
+        // The phone-host UI and TCP publisher consume changes independently.
+        boolean serverDirty;
         // UDP positions can expire independently of the full-precision TCP fallback.
         boolean fromPeerState;
+        String gpsRound;
+        int gpsGeneration;
         long fixElapsedMs;
         long ownerSequence;
     }

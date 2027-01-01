@@ -16,6 +16,9 @@
 
 package com.simplecoil.simplecoil;
 
+import com.simplecoil.protocol.GpsDelta;
+import com.simplecoil.protocol.GpsOffset;
+
 import android.app.Service;
 import android.content.BroadcastReceiver;
 import android.content.Context;
@@ -70,7 +73,8 @@ public class UDPListenerService extends Service {
     }
     private void dispatchDatagram(InetAddress source, byte[] payload, int offset, int length) {
         synchronized (relayReceiveLock) {
-            if (CombatPacket.looksLikeCombat(payload, offset, length)) processCombatPacket(source, payload, offset, length);
+            if (GpsDelta.matches(payload, offset, length)) processGpsDelta(source, payload, offset, length);
+            else if (CombatPacket.looksLikeCombat(payload, offset, length)) processCombatPacket(source, payload, offset, length);
             else if (PeerStatePacket.looksLikePeerState(payload, offset, length)) processPeerStatePacket(source, payload, offset, length);
             else processMessage(source, new String(payload, offset, length, StandardCharsets.UTF_8));
         }
@@ -947,6 +951,10 @@ public class UDPListenerService extends Service {
                     applied = applyCumulativeRowsLocked(decoded.players, knownPlayers,
                             localPlayerID, true, roundToken);
                     noteAuthorityTickLocked(decoded.snapshotSequence);
+                    PeerStatePacket.PlayerState own = Globals.isValidPlayerID(localPlayerID)
+                            ? decoded.players[localPlayerID] : null;
+                    globals.mGpsLink.tick(roundToken, ip, mLastAuthorityTickAt, own != null
+                            && (own.flags & PeerStatePacket.FLAG_GPS_VALID) != 0 ? own.gpsAgeSeconds : -1);
                 } else {
                     PeerStatePacket.PlayerState[] rows = decoded.players;
                     if (mStateAuthority) {
@@ -963,6 +971,7 @@ public class UDPListenerService extends Service {
                         if (mPeerGame || globals.mInfectionMode)
                             applied = applyCumulativeRowsLocked(peerSnapshotLocked(), knownPlayers,
                                     localPlayerID, mPeerGame, roundToken);
+                        else updatePeerGps(rows[decoded.senderID]);
                     } else {
                         gossipEvents = new StateMergeResult();
                         mergeGossipRowsLocked(rows, knownPlayers, localPlayerID, true,
@@ -1427,6 +1436,150 @@ public class UDPListenerService extends Service {
         }
     }
 
+    private GpsDelta.Motion mGpsMotion = new GpsDelta.Motion();
+    private GpsDelta.Batch mGpsBatch = new GpsDelta.Batch();
+    private long mNextGpsExpiry;
+    private final Runnable mGpsPublisher = new Runnable() {
+        @Override public void run() {
+            synchronized (mListenerStateLock) {
+                if (mDestroyed || !mStateGossipRound) return;
+                mMainHandler.postDelayed(this, GpsDelta.PERIOD_MS);
+                Globals g = Globals.getInstance();
+                if (!g.mUseGPS) return;
+                long now = SystemClock.elapsedRealtime();
+                if (now >= mNextGpsExpiry) {
+                    mNextGpsExpiry = now + GAME_TICK_INTERVAL_MS;
+                    expireMapFixes(g, now);
+                }
+                GpsOffset origin = g.mGpsOffset;
+                if (origin == null || mStateRoundUuid == null) return;
+                if (!mStateAuthority && !mStateRoundToken.equals(g.mGpsLink.active(g, now))) return;
+                int id = g.mPlayerID & 255;
+                Globals.LocalGpsFix local = g.mLocalGpsFix;
+                if (id > 0 && Globals.isValidPlayerID(id) && LiveJoin.active(id) && local != null
+                        && Globals.isFreshGpsFix(local.elapsedMs, now)) {
+                    GpsOffset.Position pos = origin.encode(local.latitude, local.longitude);
+                    if (pos != null) {
+                        GpsDelta.Fix fix;
+                        synchronized (mPeerRuntimeLock) {
+                            PeerStatePacket.PlayerState state = localPeerStateLocked(id);
+                            if (mPeerStates[id] == null) {
+                                state = state.withOwnerSequence(nextLocalStateSequenceLocked());
+                                mPeerStates[id] = state;
+                            }
+                            fix = new GpsDelta.Fix(id, state.generation, state.ownerSequence,
+                                    pos.north, pos.east, local.elapsedMs);
+                        }
+                        if (mGpsMotion.due(fix, now)) {
+                            if (mStateAuthority) mGpsBatch.add(fix);
+                            else if (g.mServerIP != null)
+                                sendDatagrams(GpsDelta.encode(mStateRoundUuid, origin, id,
+                                        Collections.singletonList(fix), now),
+                                        Collections.singletonList(g.mServerIP), LISTEN_PORT, 1, mSendGeneration);
+                        }
+                    }
+                }
+                if (!mStateAuthority || mBroadcastAddress == null) return;
+                List<GpsDelta.Fix> fixes = mGpsBatch.drain(now);
+                for (int i = fixes.size() - 1; i >= 0; i--) {
+                    GpsDelta.Fix fix = fixes.get(i);
+                    if (!LiveJoin.accepts(fix.id, fix.generation)) fixes.remove(i);
+                }
+                if (!fixes.isEmpty())
+                    sendDatagrams(GpsDelta.encode(mStateRoundUuid, origin, 0, fixes, now),
+                            Collections.singletonList(mBroadcastAddress), LISTEN_PORT, 1, mSendGeneration);
+            }
+        }
+    };
+
+    private void expireMapFixes(Globals g, long now) {
+        boolean removed = false;
+        Globals.getmGPSDataSemaphore();
+        try {
+            java.util.Iterator<Globals.GPSData> iterator = g.mGPSData.values().iterator();
+            while (iterator.hasNext()) {
+                Globals.GPSData gps = iterator.next();
+                if (gps != null && !Globals.isFreshGpsFix(gps.fixElapsedMs, now)) {
+                    iterator.remove();
+                    removed = true;
+                }
+            }
+        } finally { g.mGPSDataSemaphore.release(); }
+        if (removed) sendBroadcast(new Intent(NetMsg.NETMSG_GPSDATAUPDATE)
+                .putExtra(NetMsg.INTENT_FULLUPDATE, true));
+    }
+
+    void processGpsDelta(InetAddress source, byte[] payload, int offset, int length) {
+        long now = SystemClock.elapsedRealtime();
+        GpsDelta packet = GpsDelta.decode(payload, offset, length, now);
+        Globals g = Globals.getInstance();
+        if (packet == null || source == null || !g.mUseGPS || source.equals(mMyIP)) return;
+        Byte owner = packet.sender == 0 ? null : getPlayerID(source);
+        boolean[] known = snapshotKnownPlayers();
+        boolean changed = false;
+        synchronized (mListenerStateLock) {
+            if (!mStateGossipRound || mDestroyed || !packet.round.equals(mStateRoundUuid)
+                    || !packet.origin.sameOrigin(g.mGpsOffset)) return;
+            if (mStateAuthority) {
+                if (owner == null || (owner & 255) != packet.sender) return;
+            } else if (packet.sender != 0 || !source.equals(g.mServerIP)) return;
+            Globals.getmGPSDataSemaphore();
+            try {
+                for (GpsDelta.Fix fix : packet.fixes) {
+                    if (fix.id == (g.mPlayerID & 255) || !known[fix.id]
+                            || !LiveJoin.accepts(fix.id, fix.generation)) continue;
+                    double[] pos = packet.origin.decode(fix.north, fix.east);
+                    Globals.GPSData prior = g.mGPSData.get((byte) fix.id);
+                    if (olderGps(prior, fix.sequence, fix.generation, fix.measuredAt)) continue;
+                    changed |= saveGps(g, fix.id, fix.generation, fix.sequence, pos[0], pos[1], fix.measuredAt);
+                    if (mStateAuthority) {
+                        Globals.GPSData saved = g.mGPSData.get((byte) fix.id);
+                        if (saved.latitude == pos[0] && saved.longitude == pos[1])
+                            mGpsBatch.add(new GpsDelta.Fix(fix.id, fix.generation, fix.sequence,
+                                    fix.north, fix.east, saved.fixElapsedMs));
+                    }
+                }
+            } finally { g.mGPSDataSemaphore.release(); }
+        }
+        if (changed) sendBroadcast(new Intent(NetMsg.NETMSG_GPSDATAUPDATE));
+    }
+
+    private boolean olderGps(Globals.GPSData gps, long sequence, int generation, long measuredAt) {
+        if (gps == null) return false;
+        if (gps.fromPeerState && gps.gpsGeneration == generation && mStateRoundToken != null
+                && mStateRoundToken.equals(gps.gpsRound))
+            return sequence < gps.ownerSequence;
+        return !gps.fromPeerState && measuredAt + 1000 < gps.fixElapsedMs;
+    }
+
+    // Caller holds the GPS table lock. Motion and one-second state use the
+    // same per-owner sequence, independent of the host's batch sequence.
+    private boolean saveGps(Globals g, int id, int generation, long sequence,
+                            double latitude, double longitude, long fixAt) {
+        Globals.GPSData gps = g.mGPSData.get((byte) id);
+        if (gps == null) {
+            gps = new Globals.GPSData();
+            g.mGPSData.put((byte) id, gps);
+        }
+        boolean changed = gps.longitude != longitude || gps.latitude != latitude;
+        if (gps.fromPeerState && sequence == gps.ownerSequence && generation == gps.gpsGeneration
+                && mStateRoundToken != null && mStateRoundToken.equals(gps.gpsRound)) {
+            if (changed) return false;
+            fixAt = Math.min(fixAt, gps.fixElapsedMs);
+        }
+        gps.longitude = longitude;
+        gps.latitude = latitude;
+        gps.team = g.calcNetworkTeam((byte) id);
+        gps.fromPeerState = true;
+        gps.fixElapsedMs = fixAt;
+        gps.ownerSequence = sequence;
+        gps.gpsGeneration = generation;
+        gps.gpsRound = mStateRoundToken;
+        gps.hasUpdate |= changed;
+        gps.serverDirty |= changed;
+        return changed;
+    }
+
     private boolean updatePeerGps(PeerStatePacket.PlayerState state) {
         Globals globals = Globals.getInstance();
         if (!globals.mUseGPS)
@@ -1440,6 +1593,8 @@ public class UDPListenerService extends Service {
             if (cached != null && cached.ownerSequence == state.ownerSequence)
                 age = Math.max(age, agedPeerState(cached, now).gpsAgeSeconds);
             long fixAt = now - age * 1000L;
+            if (olderGps(gps, state.ownerSequence, state.generation, fixAt)
+                    && (state.flags & PeerStatePacket.FLAG_LEFT) == 0) return false;
             boolean usable = (state.flags & (PeerStatePacket.FLAG_GPS_VALID | PeerStatePacket.FLAG_LEFT))
                     == PeerStatePacket.FLAG_GPS_VALID
                     && age * 1000L <= Globals.GPS_DISPLAY_FIX_MAX_AGE_MS
@@ -1456,22 +1611,8 @@ public class UDPListenerService extends Service {
                 }
                 return false;
             }
-            if (gps == null) {
-                gps = new Globals.GPSData();
-                globals.mGPSData.put((byte) state.playerID, gps);
-            }
-            boolean changed = Double.compare(gps.longitude, state.longitude) != 0
-                    || Double.compare(gps.latitude, state.latitude) != 0;
-            gps.longitude = state.longitude;
-            gps.latitude = state.latitude;
-            gps.team = globals.calcNetworkTeam((byte) state.playerID);
-            if (gps.fromPeerState && state.ownerSequence == gps.ownerSequence)
-                fixAt = Math.min(fixAt, gps.fixElapsedMs);
-            gps.fromPeerState = true;
-            gps.fixElapsedMs = fixAt;
-            gps.ownerSequence = state.ownerSequence;
-            gps.hasUpdate |= changed;
-            return changed;
+            return saveGps(globals, state.playerID, state.generation, state.ownerSequence,
+                    state.latitude, state.longitude, fixAt);
         } finally {
             globals.mGPSDataSemaphore.release();
         }
@@ -2171,6 +2312,7 @@ public class UDPListenerService extends Service {
                 return;
             synchronized (mPeerRuntimeLock) {
                 PeerStatePacket.PlayerState current = localPeerStateLocked(playerID);
+                if (fixAt < mLocalGpsUpdatedAt) return;
                 mLocalGpsUpdatedAt = fixAt;
                 mPeerStates[playerID] = copyLocalState(current, nextLocalStateSequenceLocked(),
                         current.eventSequence, current.eventType, current.eventTargetID,
@@ -2498,6 +2640,10 @@ public class UDPListenerService extends Service {
             mNextLocalPeerStateSequence = 0;
             mNextLocalPeerEventSequence = 0;
             mLocalGpsUpdatedAt = 0;
+            mGpsBatch = new GpsDelta.Batch();
+            mGpsMotion = new GpsDelta.Motion();
+            Globals.getInstance().mGpsLink.reset();
+            Globals.getInstance().mGpsReveals = 0;
             mLastPublishedTeamScore = -1;
             mLastPublishedInfectionTotal = -1;
             mLastPublishedInfectedCount = -1;
@@ -2523,6 +2669,7 @@ public class UDPListenerService extends Service {
                 mPendingCombatEvents[index] = null;
             }
         }
+        mMainHandler.removeCallbacks(mGpsPublisher);
         mMainHandler.removeCallbacks(mPeerStateHeartbeat);
         mMainHandler.removeCallbacks(mAuthorityTickHeartbeat);
         mMainHandler.removeCallbacks(mGossipRecovery);
@@ -3729,6 +3876,7 @@ public class UDPListenerService extends Service {
     @Override
     public void onDestroy() {
         GameRelayService.unregister(this);
+        mMainHandler.removeCallbacks(mGpsPublisher);
         mMainHandler.removeCallbacks(mRoundEndRetry);
         synchronized (mListenerStateLock) {
             mDestroyed = true;
@@ -3925,6 +4073,8 @@ public class UDPListenerService extends Service {
             mMainHandler.removeCallbacks(mPeerStateHeartbeat);
             mMainHandler.removeCallbacks(mAuthorityTickHeartbeat);
             mMainHandler.removeCallbacks(mGossipRecovery);
+            mMainHandler.removeCallbacks(mGpsPublisher);
+            if (stateGossipRound) mMainHandler.postDelayed(mGpsPublisher, GpsDelta.PERIOD_MS);
             if (stateGossipRound && Globals.getInstance().mPlayerID > 0)
                 mMainHandler.postDelayed(mPeerStateHeartbeat, GAME_TICK_INTERVAL_MS);
             if (mStateAuthority)

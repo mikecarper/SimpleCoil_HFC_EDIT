@@ -19,6 +19,7 @@ package com.simplecoil.simplecoil;
 import com.simplecoil.protocol.EventMode;
 
 import com.simplecoil.protocol.GpsOffset;
+import com.simplecoil.protocol.GpsDelta;
 import com.simplecoil.protocol.RoundRoster;
 import com.simplecoil.protocol.Powerups;
 
@@ -323,6 +324,36 @@ public class TcpClient extends Service {
         }
     }
 
+    private volatile String mGpsDeliveryRound;
+    private volatile boolean mGpsDeliveryUdp;
+
+    // Reuse the heartbeat worker to switch a single receiver back to TCP
+    // even when that phone is stationary or has no location permission.
+    private void updateGpsDelivery(DataOutputStream writer) {
+        Globals g = Globals.getInstance();
+        String active = g.mGpsLink.active(g, SystemClock.elapsedRealtime());
+        final String token;
+        synchronized (this) {
+            if (!g.mGpsLink.supported || !g.mUseGPS || g.mLocalLobbyBenched
+                    || g.mGameState == Globals.GAME_STATE_NONE || mStatisticsRoundToken == null
+                    || mStatisticsRoundToken.equals(mLastCompletedRoundToken)) return;
+            token = mStatisticsRoundToken;
+        }
+        boolean udp = token.equals(active);
+        if (token.equals(mGpsDeliveryRound) && udp == mGpsDeliveryUdp) return;
+        try {
+            JSONObject mode = new JSONObject().put(GpsDelta.CAPABILITY, udp)
+                    .put(TcpServer.JSON_ROUND_TOKEN, token);
+            if (writer == out && writeMessage(writer, TcpServer.TCPMESSAGE_PREFIX
+                    + TcpServer.TCPPREFIX_JSON + mode) && writer == out) {
+                mGpsDeliveryUdp = udp;
+                mGpsDeliveryRound = token;
+            }
+        } catch (JSONException e) {
+            Log.w(TAG, "Cannot switch GPS delivery", e);
+        }
+    }
+
     private void sendPong() {
         synchronized (this) {
             if (mDestroyed || mPongQueued || out == null || sendExecutor.isShutdown())
@@ -331,8 +362,8 @@ public class TcpClient extends Service {
             mPongQueued = true;
             if (!scheduleSendTask(() -> {
                 try {
-                    if (writer == out)
-                        writeMessage(writer, TCP_CLIENT_PONG);
+                    if (writer == out && writeMessage(writer, TCP_CLIENT_PONG))
+                        updateGpsDelivery(writer);
                 } finally {
                     synchronized (TcpClient.this) {
                         mPongQueued = false;
@@ -865,6 +896,9 @@ public class TcpClient extends Service {
                     // Retain its monotonic offset, but gate starts until one
                     // reply verifies the host epoch, delay and clock agreement.
                     resetClockSyncLocked(rejoin && relay == mRelayClockConnection);
+                    mGpsDeliveryRound = null;
+                    Globals.getInstance().mGpsLink.supported = false;
+                    Globals.getInstance().mGpsReveals = 0;
                     mRelayClockConnection = relay;
                     sendPlayerInfo(rejoin);
                 }
@@ -963,8 +997,15 @@ public class TcpClient extends Service {
                 try { if (os != null) os.close(); } catch (Exception e) { /* ignored */ }
                 try { if (connectionOut != null) connectionOut.close(); } catch (Exception e) { /* ignored */ }
                 synchronized (this) {
-                    if (out == connectionOut)
+                    if (out == connectionOut && connectionOut != null) {
                         out = null;
+                        Globals globals = Globals.getInstance();
+                        if (globals.mGpsReveals != 0) {
+                            globals.mGpsReveals = 0;
+                            sendBroadcast(new Intent(NetMsg.NETMSG_GPSDATAUPDATE)
+                                    .putExtra(GpsDelta.REVEALS, true));
+                        }
+                    }
                     if (mActiveSocket == s)
                         mActiveSocket = null;
                 }
@@ -1038,6 +1079,8 @@ public class TcpClient extends Service {
         mLastCompletedRound = Math.max(mLastCompletedRound, completed);
         if (roundToken == null) roundToken = mStatisticsRoundToken;
         if (roundToken != null) mLastCompletedRoundToken = roundToken;
+        mGpsDeliveryRound = null;
+        Globals.getInstance().mGpsReveals = 0;
         mPendingStartInfo = null;
         mPendingStartIntent = null;
         mPendingGameStartEvent = null;
@@ -1844,6 +1887,19 @@ public class TcpClient extends Service {
                 }
                 return;
             }
+            if (game.has(GpsDelta.REVEALS)) {
+                String token = game.getString(TcpServer.JSON_ROUND_TOKEN);
+                long mask = TcpJson.getLong(game, GpsDelta.REVEALS);
+                if (mask < 0 || mask > 0xffffffffL) return;
+                synchronized (this) {
+                    if (!isCurrentSession(generation) || !token.equals(mStatisticsRoundToken)
+                            || token.equals(mLastCompletedRoundToken)) return;
+                    Globals.getInstance().mGpsReveals = mask;
+                }
+                broadcastIfCurrentSession(generation, new Intent(NetMsg.NETMSG_GPSDATAUPDATE)
+                        .putExtra(GpsDelta.REVEALS, true));
+                return;
+            }
             if (game.has(TcpServer.JSON_GPSUPDATE)) {
                 JSONArray updates = game.getJSONArray(TcpServer.JSON_GPSUPDATE);
                 if (updates.length() > Globals.MAX_PLAYER_ID)
@@ -2356,6 +2412,7 @@ public class TcpClient extends Service {
                                     globals.setBalancedAssignments(balancedTeams, balancedCheckedIn);
                                     globals.mUseGPS = useGPS;
                                     globals.mGPSMode = gpsMode;
+                                    globals.mGpsLink.supported = game.optBoolean(GpsDelta.CAPABILITY, false);
                                     globals.mOnlyServerSettings = onlyServerSettings;
                                     globals.mMapTilePort = mapTilePort;
                                     // Boss health and shields scale from this newly installed roster.
@@ -2503,6 +2560,8 @@ public class TcpClient extends Service {
                 long now = SystemClock.elapsedRealtime();
                 long fixAt = intent.getLongExtra(NetMsg.INTENT_GPS_FIX_ELAPSED_MS, now);
                 if (!Globals.isFreshGpsFix(fixAt, now)) return;
+                Globals globals = Globals.getInstance();
+                if (globals.mGpsLink.useUdpForFix(globals, now, fixAt, latitude, longitude)) return;
                 JSONObject gpsUpdate = new JSONObject();
                 try {
                     GpsOffset origin = Globals.getInstance().mGpsOffset;

@@ -423,9 +423,17 @@ the UDP record omits the unrepresentable GPS fix without changing combat data.
 This is encoding resolution, not improved GPS measurement accuracy. Invalid
 fixes, including (0, 0), never establish an origin or a map marker. An offset
 of (0, 0) is valid and means the player's position equals the real origin.
-Stationary players refresh their position every five seconds while GPS samples
-remain fresh. TCP updates retain the measurement's age, so relaying a position
-does not turn an old fix into a new one. Expired fixes are removed from the map.
+In the development build, compatible phones use UDP during a match after
+receiving a host state tick. Movement of at least 0.5 m triggers an update
+at most four times per second. Without movement, the phone resends a fresh
+position every three seconds. The normal one-second game state also includes
+positions to recover from loss. Each update preserves the measurement's age.
+The map removes expired fixes.
+
+TCP still handles setup, teammates' temporary enemy reveals, positions outside
+the square and older protocol-31 peers. Phones resume TCP location reporting
+if their own fix stops appearing in host state. A phone missing host ticks
+also requests TCP map updates until UDP returns.
 
 - Lobby join immediately begins a 12-exchange clock-calibration burst before a
   start is accepted.
