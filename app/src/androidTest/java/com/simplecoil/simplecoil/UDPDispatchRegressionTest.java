@@ -25,7 +25,6 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ThreadPoolExecutor;
@@ -251,23 +250,18 @@ public class UDPDispatchRegressionTest {
         await(sender);
     }
 
-    // The caller holds the send lock, so the new worker cannot finish early.
+    // The caller holds the send lock, so the worker cannot finish early.
     private Thread queue(Runnable send) throws Exception {
-        Set<Thread> previous = Thread.getAllStackTraces().keySet();
+        // Asking ART for every thread's stack can deadlock with the GC daemon
+        // on Android 5. Capture the persistent worker from its own executor.
+        ThreadPoolExecutor executor = sendExecutor();
+        Thread sender = executor.submit(Thread::currentThread).get(2, TimeUnit.SECONDS);
+        senders.add(sender);
         send.run();
         long deadline = SystemClock.elapsedRealtime() + 2000;
         do {
-            for (Map.Entry<Thread, StackTraceElement[]> entry : Thread.getAllStackTraces().entrySet()) {
-                Thread thread = entry.getKey();
-                if (previous.contains(thread) || thread.getState() != Thread.State.BLOCKED)
-                    continue;
-                for (StackTraceElement frame : entry.getValue()) {
-                    if (frame.getClassName().equals(UDPListenerService.class.getName())) {
-                        senders.add(thread);
-                        return thread;
-                    }
-                }
-            }
+            if (executor.getActiveCount() == 1 && sender.getState() == Thread.State.BLOCKED)
+                return sender;
             Thread.sleep(10);
         } while (SystemClock.elapsedRealtime() < deadline);
         throw new AssertionError("UDP sender did not wait for the held send lock");

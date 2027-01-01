@@ -103,7 +103,9 @@ public class AppUpdateActivityGuardTest {
     }
 
     private static final class Fixture implements AutoCloseable {
-        final FullscreenActivity activity = new FullscreenActivity();
+        final FullscreenActivity activity = new FullscreenActivity() {
+            @Override public boolean hasWindowFocus() { return true; }
+        };
         final Object previousGlobals;
         Fixture() throws Exception {
             Field singleton = Globals.class.getDeclaredField("mInstance");

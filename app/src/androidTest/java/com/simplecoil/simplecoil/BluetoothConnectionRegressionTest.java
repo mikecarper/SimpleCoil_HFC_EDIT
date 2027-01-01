@@ -51,11 +51,7 @@ public class BluetoothConnectionRegressionTest {
     private BluetoothGattCallback callback;
     private FakeGatt original;
     private FakeGatt replacement;
-    private BluetoothAdapter savedDefaultAdapter;
-    private Field defaultAdapterField;
-    private Field deviceServiceField;
-    private Object savedDeviceService;
-    private Object fakeDeviceService;
+    private BluetoothTestAdapter adapter;
     private boolean denyGattAccess;
     private boolean gattTransportAvailable = true;
     private final List<FakeGatt> connections = new ArrayList<>();
@@ -65,15 +61,14 @@ public class BluetoothConnectionRegressionTest {
     @Before
     public void setUp() throws Exception {
         service = new RecordingService();
-        savedDefaultAdapter = BluetoothAdapter.getDefaultAdapter();
-        assertNotNull(savedDefaultAdapter);
-        deviceServiceField = field(BluetoothDevice.class, "sService");
-        savedDeviceService = deviceServiceField.get(null);
-        serviceField("mBluetoothAdapter").set(service, savedDefaultAdapter);
+        adapter = new BluetoothTestAdapter(() -> {
+            if (denyGattAccess) throw new SecurityException("Test permission revocation");
+            return gattTransportAvailable ? replacement.transport : null;
+        });
+        serviceField("mBluetoothAdapter").set(service, BluetoothAdapter.getDefaultAdapter());
         callback = (BluetoothGattCallback) serviceField("mGattCallback").get(service);
         original = new FakeGatt("00:11:22:33:44:55", 1);
         replacement = new FakeGatt("00:11:22:33:44:66", 2);
-        installFakeAdapter();
         publish(original, 2);
     }
 
@@ -88,10 +83,7 @@ public class BluetoothConnectionRegressionTest {
             if (service != null) service.close();
             for (FakeGatt connection : connections) connection.gatt.close();
         } finally {
-            if (defaultAdapterField != null) defaultAdapterField.set(null, savedDefaultAdapter);
-            // BluetoothDevice caches the fake adapter's binder separately. Do
-            // not leak it into later activity/scan tests in the same process.
-            if (deviceServiceField != null) deviceServiceField.set(null, savedDeviceService);
+            if (adapter != null) adapter.close();
         }
         for (Thread worker : workers) assertFalse("Bluetooth worker survived cleanup", worker.isAlive());
         assertTrue("Bluetooth worker failed: " + failures, failures.isEmpty());
@@ -109,47 +101,15 @@ public class BluetoothConnectionRegressionTest {
         assertEquals(BluetoothProfile.STATE_CONNECTING, connectionState());
     }
 
-    private void installFakeAdapter() throws Exception {
-        // LG's Android 5.1 GATT implementation checks the process-default adapter
-        // before close/disconnect. Satisfy that guard without turning on the radio
-        // or changing the real adapter's service. Restore this reference after each test.
-        Class<?> adapterServiceType = Class.forName("android.bluetooth.IBluetooth");
-        Object adapterService = Proxy.newProxyInstance(adapterServiceType.getClassLoader(),
-                new Class<?>[]{adapterServiceType}, (proxy, method, args) -> {
-                    if (method.getName().equals("getState")) return BluetoothAdapter.STATE_ON;
-                    if (method.getName().equals("getBleQmState"))
-                        return field(BluetoothAdapter.class, "STATE_BLE_QM_ON").getInt(null);
-                    throw new AssertionError("Unexpected adapter operation: " + method.getName());
-                });
-        fakeDeviceService = adapterService;
-        Class<?> managerType = Class.forName("android.bluetooth.IBluetoothManager");
-        Object manager = Proxy.newProxyInstance(managerType.getClassLoader(), new Class<?>[]{managerType},
-                (proxy, method, args) -> {
-                    if (method.getName().equals("registerAdapter")) return adapterService;
-                    if (method.getName().equals("unregisterAdapter")) return null;
-                    if (method.getName().equals("getBluetoothGatt")) {
-                        if (denyGattAccess) throw new SecurityException("Test permission revocation");
-                        return gattTransportAvailable ? replacement.transport : null;
-                    }
-                    if (method.getName().equals("getBleQmState"))
-                        return field(BluetoothAdapter.class, "STATE_BLE_QM_ON").getInt(null);
-                    throw new AssertionError("Unexpected adapter-manager operation: " + method.getName());
-                });
-        Constructor<BluetoothAdapter> constructor = BluetoothAdapter.class.getDeclaredConstructor(managerType);
-        constructor.setAccessible(true);
-        BluetoothAdapter fakeAdapter = constructor.newInstance(manager);
-        defaultAdapterField = field(BluetoothAdapter.class, "sAdapter");
-        defaultAdapterField.set(null, fakeAdapter);
-    }
-
     @Test
     public void cleanupRestoresTheDeviceBinderCacheForFollowingTests() throws Exception {
         // Exercise the order-dependent leak even when the test runner happens
         // to schedule activity tests before connection tests.
-        deviceServiceField.set(null, fakeDeviceService);
+        Field deviceServiceField = field(BluetoothDevice.class, "sService");
+        deviceServiceField.set(null, adapter.adapterService);
         tearDown();
-        assertSame(savedDefaultAdapter, BluetoothAdapter.getDefaultAdapter());
-        assertSame(savedDeviceService, deviceServiceField.get(null));
+        assertSame(adapter.original, BluetoothAdapter.getDefaultAdapter());
+        assertSame(adapter.originalService, deviceServiceField.get(null));
     }
 
     @Test

@@ -224,6 +224,26 @@ public class UDPNetworkRecoveryTest {
         }
     }
 
+    @Test public void roundEndDoesNotWaitForAnAckFromOurOldAddress() throws Exception {
+        try (Fixture fixture = new Fixture()) {
+            String token = UUID.randomUUID().toString();
+            InetAddress peer = fixture.peer.getLocalAddress();
+            Globals.getInstance().mIPTeamMap.put(peer, (byte) 2);
+            fixture.service.startAuthoritativeStateTicks(token);
+            fixture.service.networkAddress = InetAddress.getByName("127.0.0.9");
+            fixture.refreshAddresses();
+            fixture.service.finishAuthoritativeStateTicks();
+
+            RoundEndSync receipts = (RoundEndSync) get(fixture.service, "mRoundEnds");
+            long now = android.os.SystemClock.elapsedRealtime();
+            List<RoundEndSync.Delivery> deliveries = receipts.due(now);
+            assertEquals(1, deliveries.size());
+            assertEquals(peer, deliveries.get(0).destination);
+            receipts.acknowledge(token, peer, now);
+            assertFalse(receipts.retrying(now));
+        }
+    }
+
     @Test public void aNewDhcpMaskRefreshesBroadcastEvenWhenTheLocalAddressIsUnchanged() throws Exception {
         try (Fixture fixture = new Fixture()) {
             fixture.dhcp("127.0.0.1", 24);fixture.start();fixture.refreshAddresses();

@@ -84,6 +84,30 @@ public class AdbUpdateActivityGuardTest {
         }
     }
 
+    @Test public void bothInstallersWaitForAccessoryPairingAndDialogDismissal() throws Exception {
+        try (Fixture fixture = new Fixture()) {
+            for (String field : new String[] {"mGrenadePairingInProgress", "mScanningSecondary",
+                    "mSecondaryScanPendingPermission"}) {
+                set(fixture.activity, field, true);
+                assertFalse(field, fixture.selfInstallAllowed());
+                assertFalse(field, fixture.activity.canPrepareAdbUpdate(HOST));
+                set(fixture.activity, field, false);
+            }
+            // The signal has ended but the player still has 30 seconds to confirm the ID.
+            set(fixture.activity, "mPendingGrenadeID", (byte) 7);
+            assertFalse(fixture.selfInstallAllowed());
+            assertFalse(fixture.activity.canPrepareAdbUpdate(HOST));
+            set(fixture.activity, "mPendingGrenadeID", (byte) 0);
+            // The second gun chooser owns focus after scanning has stopped.
+            fixture.activity.focused = false;
+            assertFalse(fixture.selfInstallAllowed());
+            assertFalse(fixture.activity.canPrepareAdbUpdate(HOST));
+            fixture.activity.focused = true;
+            assertTrue(fixture.selfInstallAllowed());
+            assertTrue(fixture.activity.canPrepareAdbUpdate(HOST));
+        }
+    }
+
     @Test public void onlyTheLiveSelectedLaptopsManagementDefersSelfInstallation() throws Exception {
         try (Fixture fixture = new Fixture()) {
             Globals.getInstance().mAdbManagedUpdates = true;

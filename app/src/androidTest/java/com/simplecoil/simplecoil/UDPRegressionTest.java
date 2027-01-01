@@ -329,6 +329,8 @@ public class UDPRegressionTest {
     @Test
     public void committedEndRetriesAfterLobbySocketGenerationChangesUntilAcknowledged() throws Exception {
         register(enemy, 17);
+        // Round start refreshes the local address after capturing the roster.
+        service.networkAddress = InetAddress.getByName("127.0.0.9");
         startPeerGame();
         service.voteToEndGame(PEER_ROUND_TOKEN, true);
         receiveState(enemy, votePacket(17, 1, voteRow(17, 2, true)));
@@ -435,6 +437,7 @@ public class UDPRegressionTest {
     public void voluntaryHostExitTransfersAuthorityWithoutEndingTheRound() throws Exception {
         Globals.getInstance().mPlayerID = 17;
         Globals.getInstance().mServerIP = enemy;
+        service.networkAddress = InetAddress.getByName("127.0.0.9");
         register(enemy, 1);
         register(teammate, 2);
         startPeerGame();
@@ -442,7 +445,7 @@ public class UDPRegressionTest {
         assertEquals(teammate, Globals.getInstance().mServerIP);
         assertFalse(service.isPeerStateAuthority());
         receiveState(teammate, votePacket(2, 1, quitRow(2)));
-        assertEquals(InetAddress.getByName("127.0.0.1"), Globals.getInstance().mServerIP);
+        assertEquals(service.networkAddress, Globals.getInstance().mServerIP);
         assertTrue(service.isPeerStateAuthority());
         int departures = 0;
         for (Intent event : service.events) {
@@ -1773,13 +1776,14 @@ public class UDPRegressionTest {
         InstrumentationRegistry.getInstrumentation().runOnMainSync(action);
     }
 
-    private static void awaitLookups() throws Exception {
-        for (Thread thread : Thread.getAllStackTraces().keySet()) {
-            if ("SimpleCoil UDP lookup".equals(thread.getName())) {
-                thread.join(2000);
-                assertFalse("Numeric-address lookup did not finish", thread.isAlive());
-            }
-        }
+    private void awaitLookups() throws Exception {
+        // Only this service's lookup worker matters. It retires after 100 ms idle.
+        ThreadPoolExecutor executor = (ThreadPoolExecutor) get(service, "mLookupExecutor");
+        long deadline = SystemClock.elapsedRealtime() + 2000;
+        while (executor.getPoolSize() > 0 && SystemClock.elapsedRealtime() < deadline)
+            Thread.sleep(10);
+        assertEquals("Numeric-address lookup did not finish", 0, executor.getPoolSize());
+        assertTrue(executor.getQueue().isEmpty());
         InstrumentationRegistry.getInstrumentation().waitForIdleSync();
     }
 
@@ -1836,6 +1840,7 @@ public class UDPRegressionTest {
         final List<String> roundControls = new CopyOnWriteArrayList<>();
         final List<InetAddress> roundControlRecipients = new CopyOnWriteArrayList<>();
         boolean realListener;
+        InetAddress networkAddress;
         int listenerStarts;
         boolean blockFirstLookup;
         final CountDownLatch lookupStarted = new CountDownLatch(1);
@@ -1849,6 +1854,9 @@ public class UDPRegressionTest {
         }
 
         @Override public void sendBroadcast(Intent intent) { events.add(new Intent(intent)); }
+        @Override InetAddress currentNetworkAddress() {
+            return networkAddress == null ? super.currentNetworkAddress() : networkAddress;
+        }
         @Override void sendRoundEndControl(String message, InetAddress destination) {
             roundControls.add(message);
             roundControlRecipients.add(destination);

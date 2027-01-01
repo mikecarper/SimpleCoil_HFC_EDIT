@@ -78,6 +78,7 @@ public class MapFragment extends GlobeMapFragment {
     private LocationListener mLocationListener = null;
     private boolean mResumed;
     private boolean mGPSRequested;
+    private boolean mLocationPermissionRequested;
     private QuadImageTileLayer mBaseLayer;
     private String mBaseTileUrl;
 
@@ -149,7 +150,7 @@ public class MapFragment extends GlobeMapFragment {
     private Location getLastBestLocation() {
         if (mLocationManager == null || !isAdded())
             return null;
-        // We already have this permission because of Bluetooth, but Android Studio insists on having this code or it throws an error
+        // Bluetooth scanning and precise location have separate grants on Android 12+.
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
             int hasLocationPermission = requireActivity().checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION);
             if (hasLocationPermission != PackageManager.PERMISSION_GRANTED)
@@ -289,19 +290,6 @@ public class MapFragment extends GlobeMapFragment {
     }
 
     @Override
-    public void onActivityCreated(Bundle savedInstanceState)
-    {
-        super.onActivityCreated(savedInstanceState);
-        try {
-            ViewGroup.LayoutParams params = baseControl.getContentView().getLayoutParams();
-            params.height = params.width;
-            baseControl.getContentView().setLayoutParams(params);
-        } catch (Exception e) {
-            e.printStackTrace();
-        }
-    }
-
-    @Override
     public void onResume() {
         super.onResume();
         mResumed = true;
@@ -380,10 +368,19 @@ public class MapFragment extends GlobeMapFragment {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                     int hasLocationPermission = requireActivity().checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION);
                     if (hasLocationPermission != PackageManager.PERMISSION_GRANTED) {
-                        requestPermissions(new String[]{Manifest.permission.ACCESS_FINE_LOCATION},
-                                REQUEST_LOCATION_PERMISSION);
+                        // Roster changes and returning from the permission dialog both
+                        // re-enter here. Respect a denial or an approximate-only grant.
+                        if (!mLocationPermissionRequested) {
+                            mLocationPermissionRequested = true;
+                            String[] permissions = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+                                    ? new String[]{Manifest.permission.ACCESS_FINE_LOCATION,
+                                            Manifest.permission.ACCESS_COARSE_LOCATION}
+                                    : new String[]{Manifest.permission.ACCESS_FINE_LOCATION};
+                            requestPermissions(permissions, REQUEST_LOCATION_PERMISSION);
+                        }
                         return;
                     }
+                    mLocationPermissionRequested = false;
                 }
                 mLongitude = 0;
                 mLatitude = 0;
@@ -445,10 +442,9 @@ public class MapFragment extends GlobeMapFragment {
     @Override
     public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
-        if (requestCode == REQUEST_LOCATION_PERMISSION
-                && grantResults.length > 0
-                && grantResults[0] == PackageManager.PERMISSION_GRANTED
-                && isGPSActive()) {
+        if (requestCode == REQUEST_LOCATION_PERMISSION && isGPSActive()
+                && ContextCompat.checkSelfPermission(requireContext(), Manifest.permission.ACCESS_FINE_LOCATION)
+                        == PackageManager.PERMISSION_GRANTED) {
             enableGPS(true);
         }
     }

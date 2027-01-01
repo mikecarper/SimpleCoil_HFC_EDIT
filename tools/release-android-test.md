@@ -29,8 +29,19 @@ archive](https://dl.google.com/dl/android/maven2/com/android/tools/build/gradle/
 contains `com/android/build/gradle/internal/tasks/L8DexDesugarLibTask.kt`.
 Its `dexFiles` input is traced into keep rules before L8 shrinks the helper DEX.
 
-Run the focused service tests on an idle phone after installing the matching
-test APK. The Bluetooth connection and queue tests use API 21/22 GATT objects
-with an isolated transport, while TCP client/server session and dispatch tests
-use local sockets and controlled service callbacks. These checks do not replace
-testing actual guns or multiplayer Wi-Fi traffic.
+Run the focused service tests on an idle test phone or emulator after installing
+the matching test APK. The Bluetooth connection and queue tests use Android 5.x
+GATT objects with a simulated adapter and transport. They can run on an API 21
+or 22 emulator without a Bluetooth radio. With the test device selected in ADB,
+run both suites together.
+
+```sh
+pkg=com.simplecoil.simplecoil
+adb shell am instrument -w \
+  -e class "$pkg.BluetoothConnectionRegressionTest,$pkg.BluetoothQueueRegressionTest" \
+  "$pkg.test/androidx.test.runner.AndroidJUnitRunner"
+```
+
+TCP client/server session and dispatch tests use local sockets and controlled
+service callbacks. These checks do not replace testing actual guns or
+multiplayer Wi-Fi traffic.

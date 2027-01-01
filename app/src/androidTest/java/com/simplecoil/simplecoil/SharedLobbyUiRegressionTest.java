@@ -1008,7 +1008,10 @@ public class SharedLobbyUiRegressionTest {
                 invoke(activity, "renderLobby");
                 assertEquals(View.GONE, dock.getVisibility());
                 assertEquals(View.VISIBLE, activity.findViewById(R.id.play_layout).getVisibility());
-                assertEquals(View.VISIBLE, activity.findViewById(R.id.map_fragment).getVisibility());
+                View map = activity.findViewById(R.id.map_fragment);
+                assertEquals(View.VISIBLE, map.getVisibility());
+                // MATCH_PARENT can collapse to zero height inside the gameplay ScrollView.
+                assertTrue("Keep the map height specified by the layout", map.getLayoutParams().height > 0);
                 assertEquals(0, activity.findViewById(R.id.scrollView).getPaddingBottom());
                 Globals.getInstance().mGameState = Globals.GAME_STATE_NONE;
                 invoke(activity, "renderLobby");

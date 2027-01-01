@@ -1232,9 +1232,12 @@ public class UDPListenerService extends Service {
             for (Map.Entry<InetAddress, Byte> entry : globals.mIPTeamMap.entrySet())
                 participants.put(entry.getKey(), entry.getValue() & 0xff);
         } finally { globals.mIPTeamMapSemaphore.release(); }
-        if (mMyIP != null) participants.put(mMyIP, globals.mPlayerID & 0xff);
-        if (globals.mServerIP != null && !participants.containsKey(globals.mServerIP))
-            participants.put(globals.mServerIP, 0);
+        InetAddress host = globals.mServerIP;
+        if (host != null && !participants.containsKey(host)) participants.put(host, 0);
+        // Only remote peers owe an ACK. Exclude our address at roster capture
+        // as well as at delivery, since Wi-Fi can change between the two.
+        // processRoundEnd counts the local player's vote separately.
+        if (mMyIP != null) participants.remove(mMyIP);
         return participants;
     }
 

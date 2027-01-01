@@ -40,6 +40,7 @@ import static org.junit.Assert.assertTrue;
 @RunWith(AndroidJUnit4.class)
 @SdkSuppress(minSdkVersion = 21, maxSdkVersion = 22)
 public class BluetoothQueueRegressionTest {
+    private BluetoothTestAdapter testAdapter;
     private RecordingService service;
     private BluetoothGatt gatt;
     private BluetoothGattCallback callback;
@@ -55,6 +56,9 @@ public class BluetoothQueueRegressionTest {
     @Before
     public void setUp() throws Exception {
         service = new RecordingService();
+        testAdapter = new BluetoothTestAdapter(() -> {
+            throw new AssertionError("Queue tests must use their injected GATT transport");
+        });
         BluetoothAdapter adapter = BluetoothAdapter.getDefaultAdapter();
         assertNotNull(adapter);
         BluetoothDevice device = adapter.getRemoteDevice("00:11:22:33:44:55");
@@ -107,8 +111,12 @@ public class BluetoothQueueRegressionTest {
     }
 
     @After
-    public void tearDown() {
-        if (service != null) service.close();
+    public void tearDown() throws Exception {
+        try {
+            if (service != null) service.close();
+        } finally {
+            if (testAdapter != null) testAdapter.close();
+        }
     }
 
     @Test

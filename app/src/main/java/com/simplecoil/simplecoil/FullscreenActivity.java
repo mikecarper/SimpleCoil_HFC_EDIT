@@ -3432,16 +3432,18 @@ public class FullscreenActivity extends AppCompatActivity implements PopupMenu.O
     }
 
     boolean canPrepareAdbUpdate(String host) {
-        return hasAdbUpdateHost(host) && hasWindowFocus() && !mGrenadePairingInProgress
-                && !mScanningSecondary && canInstallAppUpdateWhileIdle();
+        return hasAdbUpdateHost(host) && canInstallAppUpdateWhileIdle();
     }
 
     private boolean canInstallAppUpdateWhileIdle() {
         Globals globals = Globals.getInstance();
-        if (!mActivityResumed || isFinishing() || isDestroyed()
+        // A chooser (including the second gun picker) can own focus while we remain resumed.
+        if (!mActivityResumed || isFinishing() || isDestroyed() || !hasWindowFocus()
                 || globals.mGameState != Globals.GAME_STATE_NONE
                 || globals.mLobbyRoundActive || globals.mWaitingForLobbyRoundEnd
                 || mMatchSession.active() || hasCommittedRound() || roundEndReportPending()
+                || mGrenadePairingInProgress || mPendingGrenadeID != 0
+                || mScanningSecondary || mSecondaryScanPendingPermission
                 || mTriggerPairingActive || mCollectingNewWeaponCandidates
                 || mWeaponPairingDialog != null || isQrScannerActive() || mPowerupQrScannerActive)
             return false;
@@ -8791,8 +8793,10 @@ public class FullscreenActivity extends AppCompatActivity implements PopupMenu.O
             }
         } else {
             mSecondaryScanPendingPermission = false;
-            Toast.makeText(this, getString(R.string.error_location_permission_required), Toast.LENGTH_SHORT)
-                    .show();
+            int message = requestCode == REQUEST_CODE_BLUETOOTH_PERMISSIONS
+                    ? R.string.error_nearby_devices_permission_required
+                    : R.string.error_location_permission_required;
+            Toast.makeText(this, message, Toast.LENGTH_LONG).show();
         }
     }
 

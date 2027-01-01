@@ -4,7 +4,33 @@ SimpleCoil is an Android companion app for supported Bluetooth LE laser-tag
 hardware. This fork is based on [Dees-Troy/SimpleCoil](https://github.com/Dees-Troy/SimpleCoil)
 and retains the project's Apache-2.0 license.
 
-## Latest release (1.59)
+## Latest release (1.60)
+
+[Download the signed Android APK](https://github.com/mikecarper/SimpleCoil_HFC_EDIT/releases/download/1.60/LAZER-GUN-RUN-1.60.apk)
+or see the [release notes and checksums](https://github.com/mikecarper/SimpleCoil_HFC_EDIT/releases/tag/1.60).
+Use a Bluetooth LE phone running Android 5.0 or newer.
+
+Version 1.60 keeps both update methods from interrupting second gun scans,
+grenade pairing and confirmation, or a dialog that has focus. On Android 12
+and newer, the map requests precise and approximate location together. If you
+decline or choose approximate location, lobby updates will no longer repeat
+the prompt. To enable tracking later, grant precise location in Android app
+settings and return to the game. Allow Nearby devices for gun pairing.
+The in-game map also keeps its height when screen space is limited.
+
+If the phone's Wi-Fi address changes, it no longer waits for its own old
+address to acknowledge the end of a round.
+
+Use the same build on every phone and the matching laptop host. Versions
+1.52 through 1.60 use network protocol 31. Version 1.51 uses protocol 30 and
+cannot join the same game.
+
+Version 1.60 (code 61) installs over signed 1.52 through 1.59 releases in place
+and preserves settings and player history. The published 1.51 APK used a
+different signing key. Android requires a reinstall in that case, which
+removes local settings and player history. Save any information you need first.
+
+## Earlier releases
 
 [Download version 1.59](https://github.com/mikecarper/SimpleCoil_HFC_EDIT/releases/tag/1.59)
 for faster large-lobby joins and clock sync, retained connections between rounds,
@@ -28,16 +54,6 @@ Version 1.58 also checks the joined laptop host for a cached update. The laptop
 downloads the release once and shares it over the game Wi-Fi, including when
 the phones have no internet access.
 Release builds check GitHub on launch and install future updates while idle.
-
-Update every phone and use the matching laptop host from this release's source
-download. Versions 1.52 through 1.59 use network protocol 31; version 1.51 uses
-protocol 30 and cannot join the same game. Android 5.0 or newer is required.
-
-Version 1.59 updates signed 1.52 through 1.58 APKs in place and preserves settings and
-player history. These use the configured release signing key, which differs
-from the debug key used for the published 1.51 APK. Android cannot install
-1.59 in place over 1.51. Reinstalling removes the old app's local settings
-and player history, so save any information you need before switching.
 
 ## Platform support
 
@@ -72,7 +88,7 @@ Version 1.59 adds automatic installation through the laptop host's **Phone updat
 page. Enroll each USB-authorized phone once, then enable automatic Wi-Fi ADB
 updates. The host installs its verified cached release one phone at a time,
 without an Install tap, after reserving the idle phone and blocking new games
-until verification finishes. Install 1.59 once before enrolling; see the
+until verification finishes. Install 1.59 or newer before enrolling. See the
 [laptop setup instructions](laptop-host/README.md#automatic-installation-over-wi-fi-adb).
 
 Every published APK update must increase `versionCode`, including a replacement
@@ -249,7 +265,7 @@ for voluntary re-entry; simply waiting in the lobby does not pull you back in.
 End decisions are acknowledged and retried per phone for up to 30 seconds,
 independently of gameplay/lobby socket restarts. Completed-round receipts are
 retained for 10 minutes to repair a returning player's stale round. Old end
-messages cannot end a new round. Install 1.59 on every phone for this build.
+messages cannot end a new round.
 
 Phones prepare a nearby relay after joining the same host. Normal hub Wi-Fi
 remains the primary connection. If it fails, Bluetooth Classic links can forward
