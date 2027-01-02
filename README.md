@@ -4,33 +4,36 @@ SimpleCoil is an Android companion app for supported Bluetooth LE laser-tag
 hardware. This fork is based on [Dees-Troy/SimpleCoil](https://github.com/Dees-Troy/SimpleCoil)
 and retains the project's Apache-2.0 license.
 
-## Latest release (1.60)
+## Latest release (1.61)
 
-[Download the signed Android APK](https://github.com/mikecarper/SimpleCoil_HFC_EDIT/releases/download/1.60/LAZER-GUN-RUN-1.60.apk)
-or see the [release notes and checksums](https://github.com/mikecarper/SimpleCoil_HFC_EDIT/releases/tag/1.60).
+[Download the signed Android APK](https://github.com/mikecarper/SimpleCoil_HFC_EDIT/releases/download/1.61/LAZER-GUN-RUN-1.61.apk)
+or see the [release notes and checksums](https://github.com/mikecarper/SimpleCoil_HFC_EDIT/releases/tag/1.61).
 Use a Bluetooth LE phone running Android 5.0 or newer.
 
-Version 1.60 keeps both update methods from interrupting second gun scans,
-grenade pairing and confirmation, or a dialog that has focus. On Android 12
-and newer, the map requests precise and approximate location together. If you
-decline or choose approximate location, lobby updates will no longer repeat
-the prompt. To enable tracking later, grant precise location in Android app
-settings and return to the game. Allow Nearby devices for gun pairing.
-The in-game map also keeps its height when screen space is limited.
+After a death, you get one second of invulnerability when you respawn.
+Firing either gun ends it immediately. Your five-second bonus shield still
+works independently. The initial round countdown gives no protection at GO.
 
-If the phone's Wi-Fi address changes, it no longer waits for its own old
-address to acknowledge the end of a round.
+Version 1.61 filters old hits after respawn and reduces routine Wi-Fi and
+Bluetooth traffic. Combat reports stay immediate. Gameplay GPS uses UDP
+when available, with TCP for setup and fallback. Use the matching
+[1.61 laptop host](https://github.com/mikecarper/SimpleCoil_HFC_EDIT/tree/1.61/laptop-host)
+for the map and relay improvements.
 
 Use the same build on every phone and the matching laptop host. Versions
-1.52 through 1.60 use network protocol 31. Version 1.51 uses protocol 30 and
+1.52 through 1.61 use network protocol 31. Version 1.51 uses protocol 30 and
 cannot join the same game.
 
-Version 1.60 (code 61) installs over signed 1.52 through 1.59 releases in place
+Version 1.61 (code 63) installs over signed 1.52 through 1.60 releases in place
 and preserves settings and player history. The published 1.51 APK used a
 different signing key. Android requires a reinstall in that case, which
 removes local settings and player history. Save any information you need first.
 
 ## Earlier releases
+
+[Version 1.60](https://github.com/mikecarper/SimpleCoil_HFC_EDIT/releases/tag/1.60)
+keeps updates from interrupting pairing, improves map layout and location
+permission prompts, and fixes round-end delivery after a Wi-Fi address change.
 
 [Download version 1.59](https://github.com/mikecarper/SimpleCoil_HFC_EDIT/releases/tag/1.59)
 for faster large-lobby joins and clock sync, retained connections between rounds,
@@ -278,7 +281,7 @@ on all phones and Wi-Fi enabled on the phones within hub range. No phone-to-phon
 pairing or confirmation is required on the tested LG Android 5.1.1 phones. The
 app keeps these connections alive in the background.
 
-In the development build, each phone sends its relay heartbeat toward the
+In 1.61, each phone sends its relay heartbeat toward the
 host. The host heartbeat still reaches the whole group. Heartbeats carry
 recent native UDP receipts in each direction. A phone with working Wi-Fi
 keeps its buddy available while routine state and GPS use the native path.
@@ -393,7 +396,7 @@ event filters, the final statistics, and a downloadable JSON report. Reports
 survive lobby resets and are saved locally; they do not require GPS or a cloud
 service. See [laptop-host/README.md](laptop-host/README.md) for report storage.
 
-The development phone build reports the first ammo change promptly on an
+The 1.61 phone app reports the first ammo change promptly on an
 idle connection. During continuous fire it combines further changes into
 cumulative TCP shot totals at 250 ms intervals. Hits, grenade hits and
 eliminations go immediately. The phone can send a total early before those
@@ -447,7 +450,7 @@ the UDP record omits the unrepresentable GPS fix without changing combat data.
 This is encoding resolution, not improved GPS measurement accuracy. Invalid
 fixes, including (0, 0), never establish an origin or a map marker. An offset
 of (0, 0) is valid and means the player's position equals the real origin.
-In the development build, compatible phones use UDP during a match after
+In 1.61, compatible phones use UDP during a match after
 receiving a host state tick. Movement of at least 0.5 m triggers an update
 at most four times per second. Without movement, the phone resends a fresh
 position every three seconds. The normal one-second game state also includes
@@ -597,14 +600,22 @@ snapshots remain the final repair path for a completely missed combat burst.
 
 The receiving player's phone applies gun damage locally. A delayed Wi-Fi
 confirmation can change the shooter's display without damaging the victim
-again. The development build stamps each gun notification with a local life
-counter at Bluetooth callback entry. Both guns advance together at spawn.
+again. The phone records the local life counter and arrival time at the
+start of each Bluetooth callback. Both guns advance together at spawn.
 A queued notification from an earlier life cannot deal damage after respawn.
+
+For one second after a death respawn, gunfire, grenades, team damage and
+airstrikes cannot hurt the player. Protected hits are consumed without
+scoring or hit feedback. A shot from either gun ends protection before
+the phone processes incoming hits in that same packet. An empty trigger
+pull leaves protection active. The five-second bonus shield starts at
+respawn as usual and keeps its remaining points when protection ends.
+All timing and hit filtering happen on the phone.
 
 The phone also checks the two IR records in each gun's existing Bluetooth
 notifications. It matches the source, shot ID (full command for grenades)
 and four-bit receiver event number, even if a record changes slot or sensor.
-A changed event number can count immediately, including jumps and 15 to 0.
+When vulnerable, a changed event can count immediately, even after a jump or wrap.
 Each gun has independent counters. If both guns saw a shot, a changed event
 on the second gun can distinguish a reused shot ID within the 750 ms
 cross-gun duplicate window.

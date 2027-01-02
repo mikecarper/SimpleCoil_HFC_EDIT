@@ -1998,6 +1998,7 @@ public class GameplayRegressionTest {
                 // The GATT callbacks ran while dead. The receiver gets both
                 // notifications only after the real respawn has restored health.
                 invoke(activity, "finishSpawn", new Class<?>[]{boolean.class}, false);
+                expireRespawnProtection(activity);
                 assertEquals(Globals.GAME_STATE_RUNNING, globals.mGameState);
                 assertTrue(BluetoothLeService.telemetryLife() > queuedPrimary.getLongExtra(
                         BluetoothLeService.EXTRA_TELEMETRY_LIFE, -1));
@@ -2013,7 +2014,7 @@ public class GameplayRegressionTest {
                 assertEquals(0, get(activity, "mHitsTaken"));
                 assertTrue(udp.messages.isEmpty());
 
-                // No grace period. Accept a new shot alongside the cached one.
+                // After protection expires, accept a new shot alongside the cached one.
                 receivePowerupGatt(activity, capturedTelemetry(0, telemetryPacket(17, 1, 17, 2)));
                 assertEquals(15, get(activity, "mHealth"));
                 receivePowerupGatt(activity, capturedTelemetry(1, telemetryPacket(18, 4, 18, 3)));
@@ -2041,6 +2042,7 @@ public class GameplayRegressionTest {
                 gunTelemetry(activity, 1, 0x53, telemetryPacket(17, 4, 18, 3), 0, 0x21);
 
                 invoke(activity, "finishSpawn", new Class<?>[]{boolean.class}, false);
+                expireRespawnProtection(activity);
                 assertEquals(20, get(activity, "mHealth"));
                 assertEquals(0x04, bluetooth.writes.get(1)[2]);
                 assertEquals(0x04, guns.second.writes.get(1)[2]);
@@ -2080,6 +2082,7 @@ public class GameplayRegressionTest {
                 set(activity, "mCommandID", (byte) 0x80);
                 gunTelemetry(activity, 0, 0x7e, telemetryPacket(17, 1, 0, 0), 0x2f, 0);
                 invoke(activity, "finishSpawn", new Class<?>[]{boolean.class}, false);
+                expireRespawnProtection(activity);
                 assertEquals(0x80, bluetooth.writes.get(0)[0] & 0xff);
 
                 // Same shooter and shot ID, new receiver event (15 -> 0) before the echo.
@@ -5671,6 +5674,125 @@ public class GameplayRegressionTest {
             assertEquals(false, get(activity, "mStartGameTimer"));
             assertEquals(0, get(activity, "mRespawnShieldBonus"));
             assertNull(get(activity, "mRespawnShieldBoostTimer"));
+            assertEquals(false, invokeResult(activity, "hasRespawnProtection"));
+            telemetry(activity, 17, 1, 0, 0);
+            assertEquals("Initial GO must allow immediate hits", 1, get(activity, "mHitsTaken"));
+        });
+    }
+
+    private static void expireRespawnProtection(FullscreenActivity activity) {
+        set(activity, "mRespawnProtectionUntil", SystemClock.elapsedRealtime() - 1L);
+        assertEquals(false, invokeResult(activity, "hasRespawnProtection"));
+    }
+
+    private static void respawnWithBothGuns(FullscreenActivity activity) {
+        Globals globals = Globals.getInstance();
+        globals.mFullHealth = 20;
+        globals.mGameState = Globals.GAME_STATE_ELIMINATED;
+        set(activity, "mReloading", 3);
+        set(activity, "mSecondaryReloading", 3);
+        long before = SystemClock.elapsedRealtime();
+        invoke(activity, "finishSpawn", new Class<?>[]{boolean.class}, false);
+        long until = (long) get(activity, "mRespawnProtectionUntil");
+        assertTrue("Protection must last one second from respawn",
+                until >= before + 1000L && until <= SystemClock.elapsedRealtime() + 1000L);
+        completePowerupWrite(activity, false, (byte[]) get(activity, "mPendingReloadCommand"),
+                BluetoothGatt.GATT_SUCCESS);
+        completePowerupWrite(activity, true, (byte[]) get(activity, "mSecondaryPendingReloadCommand"),
+                BluetoothGatt.GATT_SUCCESS);
+        assertEquals(true, invokeResult(activity, "hasRespawnProtection"));
+    }
+
+    @Test
+    public void respawnProtectionSilentlyConsumesHitsFromBothGunsAcrossExpiry() {
+        scenario.onActivity(activity -> {
+            try (PowerupDualGunFixture guns = new PowerupDualGunFixture(activity)) {
+                respawnWithBothGuns(activity);
+                gunTelemetry(activity, 0, 0x01, telemetryPacket(17, 1, 0, 0), 0x2f, 0);
+                gunTelemetry(activity, 1, 0x01, telemetryPacket(0, 0, 18, 2), 0, 0x41);
+                assertEquals(20, get(activity, "mHealth"));
+                assertEquals(0, get(activity, "mHitsTaken"));
+                assertEquals(View.GONE, activity.findViewById(R.id.incoming_hit_flash_view).getVisibility());
+
+                expireRespawnProtection(activity);
+                // Both guns still report the protected hits, now in the opposite slots.
+                gunTelemetry(activity, 0, 0x02, telemetryPacket(0, 0, 17, 1), 0, 0x4f);
+                gunTelemetry(activity, 1, 0x02, telemetryPacket(18, 2, 0, 0), 0x21, 0);
+                assertEquals(20, get(activity, "mHealth"));
+                assertEquals(0, get(activity, "mHitsTaken"));
+                assertEquals(0, tcp.hostedHits);
+                assertTrue(udp.messages.isEmpty());
+                assertEquals(1, bluetooth.writes.size());
+                assertEquals(1, guns.second.writes.size());
+
+                gunTelemetry(activity, 0, 0x03, telemetryPacket(17, 1, 0, 0), 0x20, 0);
+                assertEquals(15, get(activity, "mHealth"));
+                assertEquals(1, tcp.hostedHits);
+                assertEquals(Collections.singletonList(NetMsg.NETMSG_HIT + ":17"), udp.messages);
+            }
+        });
+    }
+
+    @Test
+    public void firingEitherGunEndsProtectionBeforeSamePacketDamageButKeepsTheShield() {
+        scenario.onActivity(activity -> {
+            Globals.getInstance().mFullShields = 10;
+            try (PowerupDualGunFixture guns = new PowerupDualGunFixture(activity)) {
+                for (int slot = 0; slot < 2; slot++) {
+                    respawnWithBothGuns(activity);
+                    inactivityTrigger(activity, slot == 1);
+                    assertEquals("Trigger without ammo loss is not firing", true,
+                            invokeResult(activity, "hasRespawnProtection"));
+                    assertEquals(5, get(activity, "mRespawnShieldBonus"));
+                    byte[] trade = telemetryPacket(18, slot + 1, 0, 0);
+                    trade[FullscreenActivity.RECOIL_OFFSET_RELOAD_TRIGGER_COUNTER] = 1;
+                    trade[FullscreenActivity.RECOIL_OFFSET_SHOTS_REMAINING] = 29;
+                    receivePowerupGatt(activity, capturedTelemetry(slot, trade));
+                    assertEquals(false, invokeResult(activity, "hasRespawnProtection"));
+                    // The other gun's callback ran before the shot but its broadcast arrived later.
+                    long firedAt = (long) get(activity, "mRespawnProtectionUntil");
+                    assertTrue(firedAt > 0 && firedAt <= SystemClock.elapsedRealtime());
+                    receivePowerupGatt(activity, capturedTelemetry(1 - slot, telemetryPacket(17, slot + 3, 0, 0))
+                            .putExtra(BluetoothLeService.EXTRA_TELEMETRY_AT, firedAt - 1L));
+                    assertEquals(slot + 1, get(activity, "mHitsTaken"));
+                    // Seven damage uses five bonus points and two normal shield points.
+                    assertEquals(0, get(activity, "mRespawnShieldBonus"));
+                    assertEquals(8, get(activity, "mShield"));
+                    assertEquals(20, get(activity, "mHealth"));
+                    assertEquals(slot + 1, bluetooth.writes.size());
+                    assertEquals(slot + 1, guns.second.writes.size());
+                }
+            }
+        });
+    }
+
+    @Test
+    public void respawnProtectionConsumesGrenadesTeamDamageAndAirstrikesWithoutReplay() {
+        scenario.onActivity(activity -> {
+            Globals globals = Globals.getInstance();
+            globals.mFullHealth = 20;
+            globals.mGameState = Globals.GAME_STATE_ELIMINATED;
+            invoke(activity, "finishSpawn", new Class<?>[]{boolean.class}, false);
+            primeAirstrikeStationarity(activity, StationaryGpsTracker.STATIONARY_MS);
+            Powerups.Grant damage = targetedPowerup(2101, 17, 0, Powerups.DAMAGE_TEAM, 0);
+            Powerups.Grant airstrike = targetedPowerup(2102, 17, 0, Powerups.AIRSTRIKE, 0);
+            for (boolean retry : new boolean[]{false, true}) {
+                if (retry) expireRespawnProtection(activity);
+                receiveTelemetry(activity, grenadePacket(false, 0x01));
+                applyPowerup(activity, damage, false);
+                applyPowerup(activity, airstrike, false);
+                assertEquals(Globals.GAME_STATE_RUNNING, globals.mGameState);
+                assertEquals(20, get(activity, "mHealth"));
+                assertEquals(0, get(activity, "mHitsTaken"));
+                assertEquals(0, udp.peerEliminationPublishes);
+                assertEquals(0, tcp.hostedHits);
+                assertEquals(View.GONE, activity.findViewById(R.id.incoming_hit_flash_view).getVisibility());
+            }
+            applyPowerup(activity, targetedPowerup(2103, 17, 0, Powerups.DAMAGE_TEAM, 0), false);
+            assertEquals(15, get(activity, "mHealth"));
+            applyPowerup(activity, targetedPowerup(2104, 17, 0, Powerups.AIRSTRIKE, 0), false);
+            assertEquals(Globals.GAME_STATE_ELIMINATED, globals.mGameState);
+            assertEquals(1, udp.peerEliminationPublishes);
         });
     }
 
@@ -5689,6 +5811,7 @@ public class GameplayRegressionTest {
             assertEquals(15, shieldBar.getMax());
             assertEquals(15, shieldBar.getProgress());
 
+            expireRespawnProtection(activity);
             invoke(activity, "takeDamage", new Class<?>[]{int.class}, -3);
             assertEquals(10, get(activity, "mShield"));
             assertEquals(2, get(activity, "mRespawnShieldBonus"));
@@ -5711,6 +5834,7 @@ public class GameplayRegressionTest {
             CountDownTimer boost = (CountDownTimer) get(activity, "mRespawnShieldBoostTimer");
             assertTrue(boost != null);
 
+            expireRespawnProtection(activity);
             invoke(activity, "takeDamage", new Class<?>[]{int.class}, -7);
             assertEquals(0, get(activity, "mRespawnShieldBonus"));
             assertEquals(8, get(activity, "mShield"));
@@ -7598,6 +7722,7 @@ public class GameplayRegressionTest {
         int stopRequests;
         Intent pendingTerminal;
         int hostedShots;
+        int hostedHits;
         int startRequests;
         byte playerIdWhenStarted;
         final List<String> messages = new ArrayList<>();
@@ -7640,6 +7765,16 @@ public class GameplayRegressionTest {
         public void reportHostedShots(int count) {
             hostedShots += count;
             super.reportHostedShots(count);
+        }
+
+        @Override public synchronized void reportHostedHit(int attackerID) {
+            hostedHits++;
+            super.reportHostedHit(attackerID);
+        }
+
+        @Override public synchronized void reportHostedGrenadeHit(int grenadeID) {
+            hostedHits++;
+            super.reportHostedGrenadeHit(grenadeID);
         }
 
         @Override

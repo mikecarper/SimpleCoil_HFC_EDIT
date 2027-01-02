@@ -174,6 +174,7 @@ public class BluetoothLeService extends Service {
     public final static String EXTRA_CONNECTION_ID =
             "com.example.bluetooth.le.EXTRA_CONNECTION_ID";
     static final String EXTRA_TELEMETRY_LIFE = "com.simplecoil.simplecoil.EXTRA_TELEMETRY_LIFE";
+    static final String EXTRA_TELEMETRY_AT = "com.simplecoil.simplecoil.EXTRA_TELEMETRY_AT";
 
     /** A separate service component supplies its own GATT handle and operation queue. */
     protected int weaponSlot() {
@@ -585,6 +586,7 @@ public class BluetoothLeService extends Service {
                                          BluetoothGattCharacteristic characteristic,
                                          int status) {
             long life = telemetryLife();
+            long receivedAt = SystemClock.elapsedRealtime();
             synchronized (BluetoothLeService.this) {
                 // An unrelated or late completion must not advance another request's queue.
                 if (!isCurrentGatt(gatt) || mActiveCharacteristicRead == null
@@ -594,7 +596,7 @@ public class BluetoothLeService extends Service {
                 mActiveCharacteristicRead = null;
                 if (status == BluetoothGatt.GATT_SUCCESS) {
                     Log.d(TAG, "read success!");
-                    broadcastUpdate(characteristic, characteristic.getValue(), life);
+                    broadcastUpdate(characteristic, characteristic.getValue(), life, receivedAt);
                 } else {
                     Log.d(TAG, "read failed");
                 }
@@ -625,6 +627,7 @@ public class BluetoothLeService extends Service {
             // Stamp at callback entry, before either the service lock or the
             // activity's broadcast queue can delay the notification.
             long life = telemetryLife();
+            long receivedAt = SystemClock.elapsedRealtime();
             // The framework can reuse this mutable object while another callback
             // waits for the service monitor. Preserve this notification first.
             byte[] value = characteristic.getValue();
@@ -636,7 +639,7 @@ public class BluetoothLeService extends Service {
                     mTelemetryReceived = true;
                     mConnectionHealthDeadline = SystemClock.elapsedRealtime() + GATT_TELEMETRY_TIMEOUT_MS;
                 }
-                broadcastUpdate(characteristic, snapshot, life);
+                broadcastUpdate(characteristic, snapshot, life, receivedAt);
             }
         }
 
@@ -677,7 +680,8 @@ public class BluetoothLeService extends Service {
         sendBroadcast(intent);
     }
 
-    private void broadcastUpdate(final BluetoothGattCharacteristic characteristic, byte[] data, long life) {
+    private void broadcastUpdate(final BluetoothGattCharacteristic characteristic, byte[] data,
+                                 long life, long receivedAt) {
         if (UUID_RECOIL_TELEMETRY.equals((characteristic.getUuid()))) {
             if (data == null)
                 return;
@@ -686,6 +690,7 @@ public class BluetoothLeService extends Service {
             intent.putExtra(EXTRA_WEAPON_SLOT, weaponSlot());
             intent.putExtra(EXTRA_CONNECTION_ID, mConnectionId);
             intent.putExtra(EXTRA_TELEMETRY_LIFE, life);
+            intent.putExtra(EXTRA_TELEMETRY_AT, receivedAt);
             intent.putExtra(EXTRA_DATA, data.clone());
             sendBroadcast(intent);
         } else if (UUID_RECOIL_ID.equals((characteristic.getUuid()))) {

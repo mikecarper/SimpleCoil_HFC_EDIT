@@ -5,10 +5,13 @@ import android.content.Context;
 import android.os.CountDownTimer;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.view.View;
 import android.widget.ProgressBar;
 import android.widget.RelativeLayout;
 import android.widget.TextView;
+
+import com.simplecoil.protocol.Powerups;
 
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -35,6 +38,89 @@ import static org.junit.Assert.assertEquals;
 @Config(manifest = Config.NONE, sdk = 28)
 @LooperMode(LooperMode.Mode.PAUSED)
 public class BossHitTelemetryTest {
+    @Test public void delayedHitAt999MsIsConsumedAndNewHitAt1000MsCounts() throws Exception {
+        for (boolean secondary : new boolean[] {false, true}) try (Fixture fixture = new Fixture()) {
+            long start = SystemClock.elapsedRealtime();
+            set(fixture.activity, "mRespawnProtectionUntil", start + 1000);
+            advance(1200);
+            byte[] protectedHit = packet(17, 7, 0, 0);
+            protectedHit[10] = 0x2f;
+            fixture.receiveAt(protectedHit, secondary, start + 999);
+            fixture.receiveAt(protectedHit, secondary, start + 1000);
+            fixture.assertDamage(100, 0);
+            byte[] mixed = packet(17, 7, 17, 7);
+            mixed[10] = 0x4f;
+            mixed[13] = 0x10;
+            fixture.receiveAt(mixed, secondary, start + 1000);
+            fixture.assertDamage(95, 1);
+        }
+    }
+
+    @Test public void clipOutAndOldLifeCannotCancelButLastRoundCan() throws Exception {
+        for (boolean secondary : new boolean[] {false, true}) try (Fixture fixture = new Fixture()) {
+            long deadline = SystemClock.elapsedRealtime() + 1000;
+            set(fixture.activity, "mRespawnProtectionUntil", deadline);
+            String ammo = secondary ? "mSecondaryLastShotCount" : "mLastShotCount";
+            set(fixture.activity, ammo, (byte) 1);
+            byte[] last = packet(17, 1, 0, 0);
+            last[FullscreenActivity.RECOIL_OFFSET_SHOTS_REMAINING] = 0;
+            long priorLife = BluetoothLeService.telemetryLife();
+            BluetoothLeService.beginTelemetryLife();
+            fixture.receive(last, secondary, priorLife);
+            last[FullscreenActivity.RECOIL_OFFSET_STATUS] = 3;
+            fixture.receive(last, secondary);
+            assertEquals(deadline, get(fixture.activity, "mRespawnProtectionUntil"));
+            assertEquals((byte) 1, get(fixture.activity, ammo));
+            assertEquals(0, get(fixture.activity, "mRoundShots"));
+            fixture.assertDamage(100, 0);
+            last[FullscreenActivity.RECOIL_OFFSET_STATUS] = 2;
+            last[FullscreenActivity.RECOIL_OFFSET_HIT_BY1_SHOTID] = 2;
+            fixture.receive(last, secondary);
+            assertEquals(1, get(fixture.activity, "mRoundShots"));
+            fixture.assertDamage(95, 1);
+        }
+    }
+
+    @Test public void shotWithRefillEchoBeforeWriteCompletionAlsoEndsProtection() throws Exception {
+        for (boolean secondary : new boolean[] {false, true}) try (Fixture fixture = new Fixture()) {
+            long deadline = SystemClock.elapsedRealtime() + 1000;
+            set(fixture.activity, "mRespawnProtectionUntil", deadline);
+            set(fixture.activity, secondary ? "mSecondaryReloading" : "mReloading", 2);
+            set(fixture.activity, secondary ? "mSecondaryPendingReloadCommand" : "mPendingReloadCommand",
+                    new byte[]{(byte) 0xf0, 0, 4, 0, 1, 0, 30});
+            set(fixture.activity, secondary ? "mSecondaryLastShotCount" : "mLastShotCount", (byte) 0);
+            byte[] sample = packet(17, 1, 0, 0);
+            sample[FullscreenActivity.RECOIL_OFFSET_SHOTS_REMAINING] = 28;
+            sample[0] = (byte) 0xef;
+            fixture.receive(sample, secondary);
+            fixture.assertDamage(100, 0);
+            assertEquals(deadline, get(fixture.activity, "mRespawnProtectionUntil"));
+            sample[0] = (byte) 0xf1;
+            sample[FullscreenActivity.RECOIL_OFFSET_HIT_BY1_SHOTID] = 2;
+            fixture.receive(sample, secondary);
+            fixture.assertDamage(95, 1);
+        }
+    }
+
+    @Test public void empAmmoDropDoesNotEndProtectionAndNewRoundDoesNotInheritIt() throws Exception {
+        try (Fixture fixture = new Fixture()) {
+            long deadline = SystemClock.elapsedRealtime() + 1000;
+            set(fixture.activity, "mRespawnProtectionUntil", deadline);
+            long[] powerups = (long[]) get(fixture.activity, "mPowerupUntil");
+            powerups[Powerups.EMP] = deadline;
+            byte[] disabled = packet(17, 1, 0, 0);
+            disabled[FullscreenActivity.RECOIL_OFFSET_SHOTS_REMAINING] = 0;
+            fixture.receive(disabled, false);
+            assertEquals(deadline, get(fixture.activity, "mRespawnProtectionUntil"));
+            fixture.assertDamage(100, 0);
+            powerups[Powerups.EMP] = 0;
+            invoke(fixture.activity, "resetRoundTelemetryState", new Class<?>[0]);
+            assertEquals(0L, get(fixture.activity, "mRespawnProtectionUntil"));
+            fixture.receive(packet(17, 1, 0, 0), false);
+            fixture.assertDamage(95, 1);
+        }
+    }
+
     @Test public void cachedAndWrappedShotInEitherOrderPreserveExactlyOneNewHit() throws Exception {
         for (boolean freshFirst : new boolean[] {false, true}) try (Fixture fixture = new Fixture()) {
             byte[] hit = packet(17, 1, 0, 0);
@@ -295,6 +381,11 @@ public class BossHitTelemetryTest {
         void receive(byte[] data, boolean secondary, long life) throws Exception {
             invoke(activity, "processTelemetryData", new Class<?>[] {byte[].class, boolean.class, long.class},
                     data, secondary, life);
+        }
+
+        void receiveAt(byte[] data, boolean secondary, long receivedAt) throws Exception {
+            invoke(activity, "processTelemetryData", new Class<?>[] {byte[].class, boolean.class, long.class, long.class},
+                    data, secondary, BluetoothLeService.telemetryLife(), receivedAt);
         }
 
         void assertDamage(int health, int hits) throws Exception {

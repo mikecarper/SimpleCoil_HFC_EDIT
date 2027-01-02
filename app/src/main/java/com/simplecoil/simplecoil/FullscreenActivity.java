@@ -405,6 +405,8 @@ public class FullscreenActivity extends AppCompatActivity implements PopupMenu.O
     private static final long HEALTH_REGEN_TICK_MILLISECONDS = 1000;
     private static final int HEALTH_REGEN_TICK_AMOUNT = 1;
     private static final long RESPAWN_SHIELD_BOOST_MILLISECONDS = 5000;
+    private static final long RESPAWN_PROTECTION_MS = 1_000L;
+    private long mRespawnProtectionUntil;
 
     private boolean mScanning = false;
     private volatile boolean mConnected = false;
@@ -4604,6 +4606,15 @@ public class FullscreenActivity extends AppCompatActivity implements PopupMenu.O
         }
     }
 
+    private boolean hasRespawnProtection(long receivedAt) {
+        return receivedAt < mRespawnProtectionUntil
+                && Globals.getInstance().mGameState == Globals.GAME_STATE_RUNNING;
+    }
+
+    private boolean hasRespawnProtection() {
+        return hasRespawnProtection(SystemClock.elapsedRealtime());
+    }
+
     private void startRespawnShieldBoost() {
         startTemporaryShieldBoost((Math.max(0, Globals.getInstance().mFullShields) + 1) / 2);
     }
@@ -4907,7 +4918,7 @@ public class FullscreenActivity extends AppCompatActivity implements PopupMenu.O
     private boolean survivesDamage(int damage) {
         if (isOriginalZombieProtected())
             return true;
-        return hasPowerup(Powerups.INVULNERABLE)
+        return hasRespawnProtection() || hasPowerup(Powerups.INVULNERABLE)
                 || mHealth + mShield + mRespawnShieldBonus + mPowerupShieldBonus + damage > 0;
     }
 
@@ -4925,7 +4936,7 @@ public class FullscreenActivity extends AppCompatActivity implements PopupMenu.O
     }
 
     private void takeDamage(int damage) {
-        if (damage < 0 && hasPowerup(Powerups.INVULNERABLE)) return;
+        if (damage < 0 && (hasRespawnProtection() || hasPowerup(Powerups.INVULNERABLE))) return;
         int remainingDamage = Math.max(0, -damage);
         int powerupDamage = Math.min(mPowerupShieldBonus, remainingDamage);
         mPowerupShieldBonus -= powerupDamage;
@@ -4954,6 +4965,7 @@ public class FullscreenActivity extends AppCompatActivity implements PopupMenu.O
      * round must not suppress a real hit in the next one.
      */
     private void resetRoundTelemetryState() {
+        mRespawnProtectionUntil = 0;
         // Freeze out the previous round even during the new countdown.
         BluetoothLeService.beginTelemetryLife();
         Arrays.fill(mLastGunTelemetryLife, BluetoothLeService.telemetryLife());
@@ -5622,6 +5634,7 @@ public class FullscreenActivity extends AppCompatActivity implements PopupMenu.O
         saveRoundGunBatteries();
         mLastHostBatteryAt = -5_000;
         publishHostBatteryStatus();
+        mRespawnProtectionUntil = 0;
         Globals.getInstance().mGameState = Globals.GAME_STATE_NONE;
         updateGrenadePairingDisplay();
         updateSecondGunControls();
@@ -7022,7 +7035,7 @@ public class FullscreenActivity extends AppCompatActivity implements PopupMenu.O
     }
 
     private void applyPowerupDamage(int source, int points) {
-        if (hasPowerup(Powerups.INVULNERABLE)) return;
+        if (hasRespawnProtection() || hasPowerup(Powerups.INVULNERABLE)) return;
         if (isOriginalZombieProtected()) drainOriginalZombieAmmo(points);
         else {
             takeDamage(-points);
@@ -7524,6 +7537,7 @@ public class FullscreenActivity extends AppCompatActivity implements PopupMenu.O
     }
 
     private void startSpawn(String eliminatedBy) {
+        mRespawnProtectionUntil = 0;
         clearIncomingHitFeedback();
         stopInactivityVoiceReminder();
         mPowerupQrProgress.reset();
@@ -7627,6 +7641,7 @@ public class FullscreenActivity extends AppCompatActivity implements PopupMenu.O
         mSpawnInTV.setVisibility(View.GONE);
         resetVitalStatBars();
         BluetoothLeService.beginTelemetryLife();
+        mRespawnProtectionUntil = startingGame ? 0 : SystemClock.elapsedRealtime() + RESPAWN_PROTECTION_MS;
         Globals.getInstance().mGameState = Globals.GAME_STATE_RUNNING;
         displayCurrentTeam();
         updateSecondGunControls();
@@ -10558,7 +10573,19 @@ public class FullscreenActivity extends AppCompatActivity implements PopupMenu.O
     private void receiveGunTelemetry(Intent intent, boolean secondary) {
         long life = intent.getLongExtra(BluetoothLeService.EXTRA_TELEMETRY_LIFE,
                 BluetoothLeService.telemetryLife());
-        processTelemetryData(intent.getByteArrayExtra(BluetoothLeService.EXTRA_DATA), secondary, life);
+        long receivedAt = intent.getLongExtra(BluetoothLeService.EXTRA_TELEMETRY_AT,
+                SystemClock.elapsedRealtime());
+        processTelemetryData(intent.getByteArrayExtra(BluetoothLeService.EXTRA_DATA), secondary, life, receivedAt);
+    }
+
+    // A gun can already be firing while Android is still delivering the refill
+    // write completion. Its command echo confirms which magazine to compare.
+    private boolean firedBeforeRefillCompletion(boolean secondary, int header, int ammo) {
+        if ((secondary ? mSecondaryReloading : mReloading) != RELOADING_STATE_FINISHING)
+            return false;
+        byte[] pending = secondary ? mSecondaryPendingReloadCommand : mPendingReloadCommand;
+        return pending != null && pending.length > 6 && pending[2] == 0x04
+                && (pending[0] & 0xf0) == (header & 0xf0) && ammo < (pending[6] & 255);
     }
 
     /* Telemetry data is 20 bytes of raw data in the following format:
@@ -10577,7 +10604,7 @@ public class FullscreenActivity extends AppCompatActivity implements PopupMenu.O
        12 hit by player ID 2, player 1 seems to be 0x04 and player 2 is 0x08, sometimes this is the same as ID 1 but sometimes different if being shot by 2 people at once
        13 upper nibble is hit sensors for ID 2: 8 external, 4 front/center, 2 left, 1 right; lower nibble is a hit counter
        14 how many shots you have left, starts out at 0x1e which would be 30 in decimal and decreases when you pull the trigger
-       15 usually 02 but I have seen 03 during reload wait... some kind of status?
+       15 flags: bit 0 is reload mode (clip out), bit 1 means external sensor disconnected
        16 starts as 02 but changes to 00 after player ID is set
        17 00 Unused?
        18 00 Unused?
@@ -10592,6 +10619,10 @@ public class FullscreenActivity extends AppCompatActivity implements PopupMenu.O
     }
 
     private void processTelemetryData(final byte[] data, boolean secondary, long life) {
+        processTelemetryData(data, secondary, life, SystemClock.elapsedRealtime());
+    }
+
+    private void processTelemetryData(final byte[] data, boolean secondary, long life, long receivedAt) {
         if (secondary ? mSecondaryTelemetryCharacteristic == null
                 : mTelemetryCharacteristic == null)
             return;
@@ -10618,7 +10649,7 @@ public class FullscreenActivity extends AppCompatActivity implements PopupMenu.O
             }
             byte player_id = data[RECOIL_OFFSET_TEAM];
             byte shotsRemaining = data[RECOIL_OFFSET_SHOTS_REMAINING];
-            //byte status = data[RECOIL_OFFSET_STATUS];
+            boolean clipOut = data.length > RECOIL_OFFSET_STATUS && (data[RECOIL_OFFSET_STATUS] & 1) != 0;
             //int buttons = data[RECOIL_OFFSET_BUTTONS];
             int receivedHitBy1 = validatedHitSource(data[RECOIL_OFFSET_HIT_BY1]);
             // Often, hit_by_player2 is the same player ID as player1
@@ -10710,7 +10741,14 @@ public class FullscreenActivity extends AppCompatActivity implements PopupMenu.O
             // button can change state in the same packet. Both guns contribute
             // actual magazine deltas, never trigger pulls or disabled zeros.
             int firedShots = previousMagazine - (shotsRemaining & 255);
-            if (countRoundShots && firedShots > 0) {
+            // End protection before evaluating either hit in this same packet.
+            // Retain the cutoff for earlier callbacks queued on either gun.
+            if (hasRespawnProtection(receivedAt) && !clipOut && !firstGunTelemetry
+                    && mPowerupUntil[Powerups.EMP] == 0
+                    && ((countRoundShots && firedShots > 0)
+                        || firedBeforeRefillCompletion(secondary, data[0], shotsRemaining & 255)))
+                mRespawnProtectionUntil = receivedAt;
+            if (countRoundShots && !clipOut && firedShots > 0) {
                 mRoundShots = (int) Math.min(Globals.MAX_SCOREBOARD_VALUE, (long) mRoundShots + firedShots);
                 reportHostedShots(firedShots);
             }
@@ -10828,7 +10866,10 @@ public class FullscreenActivity extends AppCompatActivity implements PopupMenu.O
                 // someone who was already down gets the ALREADY DEAD response.
                 final boolean playerWasAlreadyEliminated = Globals.getInstance().mGameState
                         == Globals.GAME_STATE_ELIMINATED;
-                if (!roundEndReportPending() && Globals.getInstance().mGameState != Globals.GAME_STATE_NONE) {
+                // The hit histories above still consume protected events. Do
+                // not report hits, score, vibrate or drain shields for them.
+                if (!hasRespawnProtection(receivedAt) && !roundEndReportPending()
+                        && Globals.getInstance().mGameState != Globals.GAME_STATE_NONE) {
                     if (hit_by_player1 != 0 && (hit_by_player1 == Globals.GRENADE_PLAYER_ID
                             || !isBenchedHit(hitByPlayer1ID))) {
                         if (playerWasAlreadyEliminated) {
@@ -10938,7 +10979,10 @@ public class FullscreenActivity extends AppCompatActivity implements PopupMenu.O
             handleReportedGunPlayerID(player_id, secondary);
             /* We monitor the last shot count rather than trigger pulls here so we know when to
                update the displayed shots remaining and play shooting sounds. pew! pew! */
-            if ((secondary ? mSecondaryLastShotCount : mLastShotCount) != shotsRemaining) {
+            // A pre-refill clip-out sample can arrive just after write success.
+            // Keep the loaded baseline for the first live magazine delta.
+            if (!(clipOut && countRoundShots)
+                    && (secondary ? mSecondaryLastShotCount : mLastShotCount) != shotsRemaining) {
                 if (secondary) {
                     mSecondaryLastShotCount = shotsRemaining;
                     updateSecondGunControls();

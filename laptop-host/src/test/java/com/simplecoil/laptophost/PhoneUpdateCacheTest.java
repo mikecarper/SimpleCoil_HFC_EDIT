@@ -202,10 +202,15 @@ public final class PhoneUpdateCacheTest {
             fixture.busyAt.set(Integer.MAX_VALUE);fixture.idle.set(true);fixture.ready();fixture.settled();
             network.set(42, data(1024, 42));network.apkGate = new CountDownLatch(1);
             fixture.advance();fixture.cache.refreshIfStale();await(() -> network.apkCalls.get() == 2, "The deferred replacement did not start");
-            fixture.idle.set(false);network.apkGate.countDown();fixture.settled();fixture.idle.set(true);
+            fixture.idle.set(false);network.apkGate.countDown();fixture.settled();
+            // The next GET also refreshes a deferred cache. Keep it from starting a fresh download.
+            network.offline = true;fixture.idle.set(true);
             require(fixture.get(PhoneUpdateCache.APK_PATH + "42").statusCode() == 404, "A game-interrupted download was published");
             require(Arrays.equals(data(4 * 1024 * 1024, 41), fixture.get(PhoneUpdateCache.APK_PATH + "41").body()),
                     "An interrupted replacement damaged the last good cache");
+            network.offline = false;fixture.advance();fixture.cache.refreshIfStale();fixture.settled();
+            require(Arrays.equals(data(1024, 42), fixture.get(PhoneUpdateCache.APK_PATH + "42").body()),
+                    "Explicit retry did not serve the new APK");
         } finally { network.release(); }
     }
 

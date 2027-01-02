@@ -78,22 +78,27 @@ public class BluetoothLifecycleRegressionTest {
 
     @After
     public void tearDown() {
-        if (scenario != null) {
-            scenario.onActivity(current -> {
-                // No test binding was registered with Android.
-                set("mBLEServiceBound", false);
-                invoke("stopBLEScan");
-            });
-            scenario.close();
+        try {
+            if (scenario != null) {
+                scenario.onActivity(current -> {
+                    // No test binding was registered with Android.
+                    set("mBLEServiceBound", false);
+                    invoke("stopBLEScan");
+                });
+                scenario.close();
+            }
+        } finally {
+            // A successful fake binding saves its address. Restore it even
+            // if activity cleanup failed, before the next launch can retry it.
+            if (preferences != null) {
+                SharedPreferences.Editor editor = preferences.edit();
+                if (hadDeviceAddress) editor.putString(FullscreenActivity.PREF_DEVICE_ADDRESS, savedDeviceAddress);
+                else editor.remove(FullscreenActivity.PREF_DEVICE_ADDRESS);
+                editor.commit();
+            }
+            Globals.getInstance().mBossMode = savedBossMode;
+            Globals.getInstance().mPlayerID = savedPlayerID;
         }
-        if (preferences != null) {
-            SharedPreferences.Editor editor = preferences.edit();
-            if (hadDeviceAddress) editor.putString(FullscreenActivity.PREF_DEVICE_ADDRESS, savedDeviceAddress);
-            else editor.remove(FullscreenActivity.PREF_DEVICE_ADDRESS);
-            editor.commit();
-        }
-        Globals.getInstance().mBossMode = savedBossMode;
-        Globals.getInstance().mPlayerID = savedPlayerID;
     }
 
     @Test
@@ -542,6 +547,9 @@ public class BluetoothLifecycleRegressionTest {
             assertEquals(ADDRESS, bluetooth.address);
             callback.onServiceDisconnected(null);
             assertNull(get("mBluetoothLeService"));
+            assertTrue((boolean) get("mPrimaryReconnectActive"));
+            // Stop the retry on this same UI turn, before it starts a real scan.
+            invoke("cancelPrimaryReconnect");
         });
     }
 

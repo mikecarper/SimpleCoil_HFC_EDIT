@@ -7,8 +7,8 @@ Android app and their BLE laser-tag hardware.
 It speaks the protocol-31 TCP lobby, clock synchronization, GPS,
 score, respawn, grenade-pairing, and UDP discovery protocols. No Node, Python,
 database, cloud service, or internet connection is required.
-The released 1.60 phone app uses the existing TCP map updates. The development
-phone build also supports UDP map updates. Both use network protocol 31.
+Phone version 1.61 supports UDP map updates with TCP fallback. Version 1.60
+uses TCP map updates. Both use network protocol 31.
 
 The map display bundles Leaflet and serves raster map tiles from the laptop.
 Nothing is fetched from the internet while a game is running. Player markers,
@@ -32,7 +32,7 @@ phone misses a host tick, it waits the 20% drift allowance (200 ms) and then
 fills only newer rows from the player snapshots it overheard; delayed data
 never replaces newer state.
 
-The development host keeps every per-phone unicast. When all active phones
+The 1.61 host keeps every per-phone unicast. When all active phones
 connect directly through one known subnet, a successful directed broadcast
 lets it skip the extra 255.255.255.255 copy. It keeps the extra copy when
 routes are uncertain, a phone needs the relay, or a send fails locally.
@@ -245,12 +245,12 @@ Bluetooth on all phones. Version 1.40 removes automatic Wi-Fi Direct invitations
 the tested LG Android 5.1.1 phones need no pairing confirmation for this fallback.
 The laptop also disables Wi-Fi Direct preparation on admitted 1.39 phones.
 The laptop listens for game relays on TCP 17514 (the configured game TCP port + 4).
-The development host uses the relay heartbeat to track native UDP reception
+The 1.61 host uses the relay heartbeat to track native UDP reception
 separately for each direction. It mirrors a periodic state or GPS batch once
 per phone needing it, even when native Wi-Fi sends both broadcast and unicast
 copies. Phone heartbeats travel toward the host. The host heartbeat reaches
-all admitted phones over the available paths. Use the matching development
-phone build for both sides of this optimization. Old protocol-31 clients do
+all admitted phones over the available paths. Use the matching 1.61
+phone app for both sides of this optimization. Old protocol-31 clients do
 not confirm native reception, so the host keeps their relay fallback active.
 Phones retain their admitted logical addresses and identities across radio loss.
 The host reserves a disconnected relay player's seat while it reconnects; an
@@ -656,7 +656,7 @@ optional power-up/team-check-in QRs are independent of respawn scanning.
 The Android app requests GPS and network-location fixes every 250 ms while GPS
 mode is active. GPS remains the preferred source; the network provider can
 produce a useful initial location while a phone is acquiring satellites. The
-development phone build reports changes of at least 0.5 m over UDP during
+1.61 phone app reports changes of at least 0.5 m over UDP during
 gameplay, at most four times per second. The laptop combines pending fixes
 into one broadcast per game LAN, up to four times per second. A single phone
 update uses 49 bytes and a batch of all 32 players uses 421 bytes before
