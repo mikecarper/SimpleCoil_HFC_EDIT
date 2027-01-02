@@ -501,16 +501,6 @@ public class FullscreenActivity extends AppCompatActivity implements PopupMenu.O
     private static boolean mHasLivesLimit = false;
     private static int mLives = 0;
 
-    private static class LastHitData {
-        int playerID = Globals.INVALID_PLAYER_ID;
-        byte shotID;
-
-        void remember(int playerID, byte shotID) {
-            this.playerID = playerID > 0 ? playerID : Globals.INVALID_PLAYER_ID;
-            this.shotID = shotID;
-        }
-    }
-
     private static final class WeaponCandidate {
         final String address;
         final String name;
@@ -521,10 +511,7 @@ public class FullscreenActivity extends AppCompatActivity implements PopupMenu.O
         }
     }
 
-    private final LastHitData mLastHitData1 = new LastHitData();
-    private final LastHitData mLastHitData2 = new LastHitData();
-    private final LastHitData mSecondaryLastHitData1 = new LastHitData();
-    private final LastHitData mSecondaryLastHitData2 = new LastHitData();
+    private final GunHitHistory[] mGunHitHistory = {new GunHitHistory(), new GunHitHistory()};
     private final long[] mLastGunTelemetryLife = {-1, -1};
 
     private final GunBattery mGunBattery = new GunBattery(SystemClock::elapsedRealtime);
@@ -984,6 +971,7 @@ public class FullscreenActivity extends AppCompatActivity implements PopupMenu.O
     }
 
     private void resetSecondaryBluetoothServices() {
+        mGunHitHistory[1].reset();
         clearReloadRecovery(true);
         if (mSecondaryReconnectRunnable != null) {
             mWeaponPairingHandler.removeCallbacks(mSecondaryReconnectRunnable);
@@ -4969,10 +4957,7 @@ public class FullscreenActivity extends AppCompatActivity implements PopupMenu.O
         // Freeze out the previous round even during the new countdown.
         BluetoothLeService.beginTelemetryLife();
         Arrays.fill(mLastGunTelemetryLife, BluetoothLeService.telemetryLife());
-        mLastHitData1.remember(0, (byte) 0);
-        mLastHitData2.remember(0, (byte) 0);
-        mSecondaryLastHitData1.remember(0, (byte) 0);
-        mSecondaryLastHitData2.remember(0, (byte) 0);
+        for (GunHitHistory history : mGunHitHistory) history.reset();
         mDualGunHitDeduper.reset();
         mLastHitMessage = 0;
         Arrays.fill(mLastAlreadyDeadFeedbackAt, 0);
@@ -6361,6 +6346,10 @@ public class FullscreenActivity extends AppCompatActivity implements PopupMenu.O
     /* Second stage of the reload commands which tells the tagger how many shots to load and allows
        it to shoot again. Command format is 00 00 04 00 PLAYER_ID 00 SHOT_COUNT and then 0 filled. */
     private void finishReload() {
+        finishReload(false);
+    }
+
+    private void finishReload(boolean respawn) {
         boolean roundStart = mReloading == RELOADING_STATE_ROUND_START;
         if (roundEndReportPending() || hasPowerup(Powerups.EMP) || hasPendingEmpReplay()
                 || (mReloading != RELOADING_STATE_STARTED
@@ -6383,6 +6372,8 @@ public class FullscreenActivity extends AppCompatActivity implements PopupMenu.O
         command[5] = WEAPON_PROFILE;
         command[6] = (byte) activeMagazineSize();
         mCommandCharacteristic.setWriteType(BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT);
+        if (respawn)
+            mGunHitHistory[0].onRespawnRefill(command[0], SystemClock.elapsedRealtime());
         mPendingReloadCommand = command.clone();
         mBluetoothLeService.writeCharacteristic(mCommandCharacteristic, command);
     }
@@ -6525,6 +6516,7 @@ public class FullscreenActivity extends AppCompatActivity implements PopupMenu.O
     }
 
     private void abandonReloadWrite(boolean secondary) {
+        mGunHitHistory[secondary ? 1 : 0].cancelRefill();
         clearReloadRecovery(secondary);
         int state = Globals.getInstance().mGameState == Globals.GAME_STATE_RUNNING
                 ? RELOADING_STATE_NONE : RELOADING_STATE_ELIMINATED;
@@ -7644,9 +7636,10 @@ public class FullscreenActivity extends AppCompatActivity implements PopupMenu.O
         publishPeerRuntimeState();
         playSound(R.raw.spawn);
         if (!startingGame) {
-            // Death respawns still refill/enable both guns at the respawn point.
-            finishReload();
-            finishSecondaryReload();
+            // Only these refills mark a new life. Ordinary reloads, EMP
+            // recovery and countdown preparation must not arm the echo filter.
+            finishReload(true);
+            finishSecondaryReload(true);
         } else {
             mEmptyTriggerCount = 0;
             mSecondaryEmptyTriggerCount = 0;
@@ -9018,6 +9011,7 @@ public class FullscreenActivity extends AppCompatActivity implements PopupMenu.O
     }
 
     private void resetBluetoothServices() {
+        mGunHitHistory[0].reset();
         clearReloadRecovery(false);
         cancelWeaponSyncTriggerHint();
         stopReloadVoiceReminder();
@@ -9208,6 +9202,7 @@ public class FullscreenActivity extends AppCompatActivity implements PopupMenu.O
             return;
         String action = intent.getAction();
         if (BluetoothLeService.ACTION_GATT_CONNECTED.equals(action)) {
+            mGunHitHistory[1].reset();
             mSecondaryConnected = true;
             mSecondaryCommunicating = false;
             resetBatteryLevel(true);
@@ -9375,6 +9370,10 @@ public class FullscreenActivity extends AppCompatActivity implements PopupMenu.O
     }
 
     private void finishSecondaryReload() {
+        finishSecondaryReload(false);
+    }
+
+    private void finishSecondaryReload(boolean respawn) {
         if (roundEndReportPending() || hasPowerup(Powerups.EMP) || hasPendingEmpReplay()) return;
         boolean roundStart = mSecondaryReloading == RELOADING_STATE_ROUND_START;
         if ((mSecondaryReloading != RELOADING_STATE_STARTED
@@ -9395,6 +9394,8 @@ public class FullscreenActivity extends AppCompatActivity implements PopupMenu.O
         command[4] = Globals.getInstance().mPlayerID;
         command[5] = WEAPON_PROFILE;
         command[6] = (byte) activeMagazineSize();
+        if (respawn)
+            mGunHitHistory[1].onRespawnRefill(command[0], SystemClock.elapsedRealtime());
         mSecondaryPendingReloadCommand = command.clone();
         mSecondaryCommandCharacteristic.setWriteType(BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT);
         mSecondaryBluetoothLeService.writeCharacteristic(mSecondaryCommandCharacteristic, command);
@@ -9419,6 +9420,7 @@ public class FullscreenActivity extends AppCompatActivity implements PopupMenu.O
             }
             final String action = intent.getAction();
             if (BluetoothLeService.ACTION_GATT_CONNECTED.equals(action)) {
+                mGunHitHistory[0].reset();
                 mConnected = true;
                 mCommunicating = false; // When we receive the first packet, we'll switch layouts
                 resetBatteryLevel(false);
@@ -10560,7 +10562,7 @@ public class FullscreenActivity extends AppCompatActivity implements PopupMenu.O
     }
 
     /* Telemetry data is 20 bytes of raw data in the following format:
-       00 seems to be part of a continuous counter, first byte always 0 and second byte counts 0 to F, increments with each packet sent
+       00 upper nibble echoes the last command ID, lower nibble counts notifications modulo 16
        01 player ID, 01, 02, 03, etc. 00 when not set
        02 first byte is the power button 0 unpressed and 1 for pressed, second is button presses, 01 for trigger, 02 for reload, 04 for back button, add them together for pressing multiple buttons, so 07 means all three buttons are being pressed
        03 counters for the number of times a button has been pressed, the first byte is reload presses, second byte is trigger presses
@@ -10568,10 +10570,10 @@ public class FullscreenActivity extends AppCompatActivity implements PopupMenu.O
        05 first byte unused, second byte is a count of power button presses
        06 battery reading, low byte (raw units, not a percentage or calibrated volts)
        07 battery reading, high byte - 10 hex for fresh pistol alkalines, 0E for charged rechargeables; rifle values are about 50% higher; drops under recoil load
-       08 00 related to being hit by ID 1, usually around 3* so 3D or 3E but somewhat random
+       08 hit 1: low three bits are the shot counter, grenades use the full byte
        09 hit by player ID 1, player 1 seems to be 0x04 and player 2 is 0x08, 0x0C, 0x10, 0x14, 0x18
        10 upper nibble is hit sensors for ID 1: 8 external, 4 front/center, 2 left, 1 right; lower nibble is a hit counter
-       11 related to being hit by ID 2, usually around 3* so 3D or 3E but somewhat random
+       11 hit 2: low three bits are the shot counter, grenades use the full byte
        12 hit by player ID 2, player 1 seems to be 0x04 and player 2 is 0x08, sometimes this is the same as ID 1 but sometimes different if being shot by 2 people at once
        13 upper nibble is hit sensors for ID 2: 8 external, 4 front/center, 2 left, 1 right; lower nibble is a hit counter
        14 how many shots you have left, starts out at 0x1e which would be 30 in decimal and decreases when you pull the trigger
@@ -10618,8 +10620,6 @@ public class FullscreenActivity extends AppCompatActivity implements PopupMenu.O
             byte shotsRemaining = data[RECOIL_OFFSET_SHOTS_REMAINING];
             //byte status = data[RECOIL_OFFSET_STATUS];
             //int buttons = data[RECOIL_OFFSET_BUTTONS];
-            LastHitData lastHitData1 = secondary ? mSecondaryLastHitData1 : mLastHitData1;
-            LastHitData lastHitData2 = secondary ? mSecondaryLastHitData2 : mLastHitData2;
             int receivedHitBy1 = validatedHitSource(data[RECOIL_OFFSET_HIT_BY1]);
             // Often, hit_by_player2 is the same player ID as player1
             int receivedHitBy2 = validatedHitSource(data[RECOIL_OFFSET_HIT_BY2]);
@@ -10627,33 +10627,39 @@ public class FullscreenActivity extends AppCompatActivity implements PopupMenu.O
                     & (receivedHitBy1 == Globals.GRENADE_PLAYER_ID ? 0xff : 0x07));
             byte receivedShot2 = (byte) (data[RECOIL_OFFSET_HIT_BY2_SHOTID]
                     & (receivedHitBy2 == Globals.GRENADE_PLAYER_ID ? 0xff : 0x07));
-            if (stale) {
-                // Guns repeat their last hit slots. Remember only the IDs
-                // until this gun's first live packet, so a repeated slot
-                // cannot turn into fresh damage or erase a newer hit.
-                lastHitData1.remember(receivedHitBy1, receivedShot1);
-                lastHitData2.remember(receivedHitBy2, receivedShot2);
-                return;
-            }
+            long seenAt = SystemClock.elapsedRealtime();
+            // Save raw slots even when the other blaster already counted a hit.
+            // Queued previous-life packets can only prime this gun's history
+            // before its first current-life packet.
+            int repeats = mGunHitHistory[gun].observe(data[0],
+                    receivedHitBy1, receivedShot1, data[RECOIL_OFFSET_HIT_BY1_SENSOR],
+                    receivedHitBy2, receivedShot2, data[RECOIL_OFFSET_HIT_BY2_SENSOR],
+                    seenAt, stale);
+            if (stale) return;
             mLastGunTelemetryLife[gun] = life;
+            // Grenade pairing and disarm still see all control reports.
             int hit_by_player1 = receivedHitBy1;
             int hit_by_player2 = receivedHitBy2;
+            if ((repeats & GunHitHistory.REPEAT_FIRST) != 0 && isDamageHit(receivedHitBy1, receivedShot1))
+                hit_by_player1 = 0;
+            if ((repeats & GunHitHistory.REPEAT_SECOND) != 0 && isDamageHit(receivedHitBy2, receivedShot2))
+                hit_by_player2 = 0;
+            // Both sensors can see the same physical shot. Remove cached
+            // records first so a fresh reuse in either slot still counts.
+            if (hit_by_player2 == hit_by_player1 && receivedShot2 == receivedShot1)
+                hit_by_player2 = 0;
             // Remember primary hits before gun 2's first packet, too. That
             // first packet must not count the same physical hit a second time.
             if (isLocalBoss()) {
-                long seenAt = SystemClock.elapsedRealtime();
-                int slot = secondary ? 1 : 0;
                 int source1 = hit_by_player1 == Globals.GRENADE_PLAYER_ID
                         ? 33 : hit_by_player1 >> 2;
                 int source2 = hit_by_player2 == Globals.GRENADE_PLAYER_ID
                         ? 33 : hit_by_player2 >> 2;
-                int shot1 = data[RECOIL_OFFSET_HIT_BY1_SHOTID]
-                        & (source1 == 33 ? 0xff : 0x07);
-                int shot2 = data[RECOIL_OFFSET_HIT_BY2_SHOTID]
-                        & (source2 == 33 ? 0xff : 0x07);
-                if (!mDualGunHitDeduper.accept(slot, source1, shot1, seenAt))
+                if (!mDualGunHitDeduper.accept(gun, source1, receivedShot1 & 0xff,
+                        data[RECOIL_OFFSET_HIT_BY1_SENSOR], seenAt))
                     hit_by_player1 = 0;
-                if (!mDualGunHitDeduper.accept(slot, source2, shot2, seenAt))
+                if (!mDualGunHitDeduper.accept(gun, source2, receivedShot2 & 0xff,
+                        data[RECOIL_OFFSET_HIT_BY2_SENSOR], seenAt))
                     hit_by_player2 = 0;
             }
             byte trigger_counter = (byte)(data[RECOIL_OFFSET_RELOAD_TRIGGER_COUNTER] & (byte)0x0F);
@@ -10809,17 +10815,6 @@ public class FullscreenActivity extends AppCompatActivity implements PopupMenu.O
                 int healthRemoved = 0;
                 int incomingHitSensorMask = 0;
                 byte hit_by_id = 0;
-                // Only the right-most 3 bits make up a normal shot ID. Grenades
-                // instead use the complete byte for a grenade ID and command, so
-                // retain all of it when filtering repeated telemetry packets.
-                byte shot_id1 = receivedShot1;
-                byte shot_id2 = receivedShot2;
-                //Log.e(TAG, "Hit by " + hit_by_player1);
-                /*if (hit_by_player2 != 0) {
-                    Log.e(TAG, "hitdata: " + Integer.toHexString(hit_by_player1) + " " + Integer.toHexString(data[RECOIL_OFFSET_HIT_BY1_SHOTID] & 0xFF) + " " + Integer.toHexString(hit_by_player2) + " " + Integer.toHexString(data[RECOIL_OFFSET_HIT_BY2_SHOTID] & 0xFF));
-                } else {
-                    Log.e(TAG, "hitdata: " + Integer.toHexString(hit_by_player1) + " " + Integer.toHexString(data[RECOIL_OFFSET_HIT_BY1_SHOTID] & 0xFF));
-                }*/
                 if (hit_by_player1 == Globals.GRENADE_PLAYER_ID)
                     processGrenadeCommand(data[RECOIL_OFFSET_HIT_BY1_SHOTID]);
                 if (hit_by_player2 == Globals.GRENADE_PLAYER_ID)
@@ -10836,9 +10831,6 @@ public class FullscreenActivity extends AppCompatActivity implements PopupMenu.O
                 if (!roundEndReportPending() && Globals.getInstance().mGameState != Globals.GAME_STATE_NONE) {
                     if (hit_by_player1 != 0 && (hit_by_player1 == Globals.GRENADE_PLAYER_ID
                             || !isBenchedHit(hitByPlayer1ID))) {
-                    if ((lastHitData1.playerID == hit_by_player1 && lastHitData1.shotID == shot_id1) || (lastHitData2.playerID == hit_by_player1 && lastHitData2.shotID == shot_id1)) {
-                        //Log.e(TAG, "Hit by 1 is using same shot ID from a previous hit, filter!" + hit_by_player1 + " " + data[RECOIL_OFFSET_HIT_BY1_SHOTID]);
-                    } else {
                         if (playerWasAlreadyEliminated) {
                             if (!mStartGameTimer && isDamageHit(hit_by_player1,
                                     data[RECOIL_OFFSET_HIT_BY1_SHOTID]))
@@ -10880,11 +10872,7 @@ public class FullscreenActivity extends AppCompatActivity implements PopupMenu.O
                                         data[RECOIL_OFFSET_HIT_BY1_SENSOR]);
                         }
                     }
-                    }
-                    boolean duplicateInPacket = hit_by_player2 == hit_by_player1 && shot_id2 == shot_id1;
-                    if (duplicateInPacket || (lastHitData1.playerID == hit_by_player2 && lastHitData1.shotID == shot_id2) || (lastHitData2.playerID == hit_by_player2 && lastHitData2.shotID == shot_id2)) {
-                        //Log.e(TAG, "Hit by 2 is using same shot ID from a previous hit, filter!");
-                    } else if (hit_by_player2 != 0
+                    if (hit_by_player2 != 0
                             && (hit_by_player2 == Globals.GRENADE_PLAYER_ID
                             || !isBenchedHit(hitByPlayer2ID))
                             && (playerWasAlreadyEliminated || survivesDamage(healthRemoved))) {
@@ -10926,9 +10914,6 @@ public class FullscreenActivity extends AppCompatActivity implements PopupMenu.O
                             healthRemoved += secondHitDamage;
                         }
                     }
-                    lastHitData1.remember(receivedHitBy1, receivedShot1);
-                    lastHitData2.remember(receivedHitBy2, receivedShot2);
-                    //TODO hit conformation for the other player vibration toogle
                     if (healthRemoved != 0) {
                         if (Globals.getInstance().mGameState == Globals.GAME_STATE_RUNNING) {
                             if (isOriginalZombieProtected() && !hasPowerup(Powerups.INVULNERABLE)) {
@@ -10945,12 +10930,6 @@ public class FullscreenActivity extends AppCompatActivity implements PopupMenu.O
                         }
                     }
                 }
-            } else {
-                // An idle packet only clears its own gun. Preserve raw hits
-                // suppressed by the cross-gun filter so a cached packet cannot
-                // become fresh damage when that filter's short window expires.
-                lastHitData1.remember(receivedHitBy1, receivedShot1);
-                lastHitData2.remember(receivedHitBy2, receivedShot2);
             }
             // Before joining, the gun can supply a local player selection.
             // Once joined, its telemetry only confirms the host's assigned ID.

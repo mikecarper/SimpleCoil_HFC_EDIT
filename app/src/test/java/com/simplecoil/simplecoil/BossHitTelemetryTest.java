@@ -35,6 +35,39 @@ import static org.junit.Assert.assertEquals;
 @Config(manifest = Config.NONE, sdk = 28)
 @LooperMode(LooperMode.Mode.PAUSED)
 public class BossHitTelemetryTest {
+    @Test public void cachedAndWrappedShotInEitherOrderPreserveExactlyOneNewHit() throws Exception {
+        for (boolean freshFirst : new boolean[] {false, true}) try (Fixture fixture = new Fixture()) {
+            byte[] hit = packet(17, 1, 0, 0);
+            hit[10] = 0x2f;
+            fixture.receive(hit, false);
+            fixture.assertDamage(95, 1);
+            byte[] mixed = packet(17, 1, 17, 1);
+            mixed[10] = (byte) (freshFirst ? 0x20 : 0x4f);
+            mixed[13] = (byte) (freshFirst ? 0x4f : 0x20);
+            fixture.receive(mixed, false);
+            fixture.receive(mixed, false);
+            fixture.assertDamage(90, 2);
+        }
+    }
+
+    @Test public void wrappedShotAfterBothReceiversSawFirstHitCanChangeGuns() throws Exception {
+        for (boolean secondary : new boolean[] {false, true}) try (Fixture fixture = new Fixture()) {
+            byte[] hit = packet(17, 7, 0, 0);
+            hit[10] = 0x22;
+            fixture.receive(hit, secondary);
+            hit[10] = 0x4f;
+            fixture.receive(hit, !secondary);
+            fixture.assertDamage(95, 1);
+            fixture.receive(packet(0, 0, 0, 0), !secondary);
+            advance(500);
+            hit[10] = 0x20;
+            fixture.receive(hit, !secondary);
+            hit[10] = 0x23;
+            fixture.receive(hit, secondary);
+            fixture.assertDamage(90, 2);
+        }
+    }
+
     @Test public void queuedHitsFromPreviousLifeOnlyPrimeThatGunsHitHistory() throws Exception {
         for (boolean secondary : new boolean[] {false, true}) try (Fixture fixture = new Fixture()) {
             long old = BluetoothLeService.telemetryLife();

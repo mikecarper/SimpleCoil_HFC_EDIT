@@ -23,6 +23,7 @@ final class BluetoothTestAdapter implements AutoCloseable {
         adapterService = Proxy.newProxyInstance(adapterServiceType.getClassLoader(),
                 new Class<?>[]{adapterServiceType}, (proxy, method, args) -> {
                     if (method.getName().equals("getState")) return BluetoothAdapter.STATE_ON;
+                    if (method.getName().equals("getRemoteName")) return "SRG1";
                     if (method.getName().equals("getBleQmState"))
                         return field(BluetoothAdapter.class, "STATE_BLE_QM_ON").getInt(null);
                     throw new AssertionError("Unexpected adapter operation: " + method.getName());

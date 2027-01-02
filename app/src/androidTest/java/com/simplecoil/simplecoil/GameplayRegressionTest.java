@@ -2023,6 +2023,90 @@ public class GameplayRegressionTest {
         });
     }
 
+    @Test
+    public void lateHitsAfterIdleDoNotHideFreshHitsWhileEitherGunStillEchoesDisable() {
+        scenario.onActivity(activity -> {
+            Object previousCommandID = get(activity, "mCommandID");
+            try (PowerupDualGunFixture guns = new PowerupDualGunFixture(activity)) {
+                Globals globals = Globals.getInstance();
+                globals.mFullHealth = 20;
+                globals.mGameState = Globals.GAME_STATE_ELIMINATED;
+                set(activity, "mSecondaryLastShotCount", (byte) 30);
+                set(activity, "mCommandID", (byte) 0xf0);
+                set(activity, "mSecondaryCommandID", (byte) 0x50);
+                invoke(activity, "startReload", new Class<?>[]{int.class}, 3);
+                completePowerupWrite(activity, false, bluetooth.writes.get(0), BluetoothGatt.GATT_SUCCESS);
+                completePowerupWrite(activity, true, guns.second.writes.get(0), BluetoothGatt.GATT_SUCCESS);
+                gunTelemetry(activity, 0, 0xfe, telemetryPacket(17, 1, 0, 0), 0x2f, 0);
+                gunTelemetry(activity, 1, 0x53, telemetryPacket(17, 4, 18, 3), 0, 0x21);
+
+                invoke(activity, "finishSpawn", new Class<?>[]{boolean.class}, false);
+                assertEquals(20, get(activity, "mHealth"));
+                assertEquals(0x04, bluetooth.writes.get(1)[2]);
+                assertEquals(0x04, guns.second.writes.get(1)[2]);
+                assertEquals("Primary command ID wrapped", 0, bluetooth.writes.get(1)[0]);
+                assertEquals(0x60, guns.second.writes.get(1)[0]);
+                completePowerupWrite(activity, false, bluetooth.writes.get(1), BluetoothGatt.GATT_SUCCESS);
+                completePowerupWrite(activity, true, guns.second.writes.get(1), BluetoothGatt.GATT_SUCCESS);
+
+                // GATT write completion and the gun's command echo arrive independently.
+                gunTelemetry(activity, 0, 0xff, telemetryPacket(0, 0, 0, 0), 0, 0);
+                gunTelemetry(activity, 1, 0x54, telemetryPacket(0, 0, 0, 0), 0, 0);
+                // Both old hits changed sensor and slot. Keep the new hit alongside each.
+                gunTelemetry(activity, 0, 0xf1, telemetryPacket(18, 2, 17, 1), 0x20, 0x4f);
+                assertEquals(13, get(activity, "mHealth"));
+                // Gun 2's other slot has no sensor or counter evidence. A reused
+                // legacy shot ID after an idle packet must still count.
+                gunTelemetry(activity, 1, 0x55, telemetryPacket(18, 3, 17, 4), 0x41, 0);
+                assertEquals(8, get(activity, "mHealth"));
+                assertEquals(2, get(activity, "mHitsTaken"));
+                assertEquals("Only disable and refill", 2, bluetooth.writes.size());
+                assertEquals("Only disable and refill", 2, guns.second.writes.size());
+            } finally {
+                set(activity, "mCommandID", previousCommandID);
+            }
+        });
+    }
+
+    @Test
+    public void reusedShotIdCountsAfterHitCounterWrapAndLostRefillEcho() {
+        scenario.onActivity(activity -> {
+            Object previousCommandID = get(activity, "mCommandID");
+            try {
+                Globals globals = Globals.getInstance();
+                globals.mFullHealth = 20;
+                globals.mGameState = Globals.GAME_STATE_ELIMINATED;
+                set(activity, "mReloading", 3);
+                set(activity, "mCommandID", (byte) 0x80);
+                gunTelemetry(activity, 0, 0x7e, telemetryPacket(17, 1, 0, 0), 0x2f, 0);
+                invoke(activity, "finishSpawn", new Class<?>[]{boolean.class}, false);
+                assertEquals(0x80, bluetooth.writes.get(0)[0] & 0xff);
+
+                // Same shooter and shot ID, new receiver event (15 -> 0) before the echo.
+                gunTelemetry(activity, 0, 0x71, telemetryPacket(17, 1, 0, 0), 0x20, 0);
+                assertEquals(15, get(activity, "mHealth"));
+                gunTelemetry(activity, 0, 0x72, telemetryPacket(0, 0, 17, 1), 0, 0x40);
+                assertEquals("Moving the same event cannot deal damage twice", 15, get(activity, "mHealth"));
+
+                // Lost the entire 0x8 echo and more than half the counter space.
+                gunTelemetry(activity, 0, 0x9d, telemetryPacket(17, 1, 0, 0), 0x2d, 0);
+                assertEquals(10, get(activity, "mHealth"));
+                assertEquals(2, get(activity, "mHitsTaken"));
+                assertEquals("No echo probes or retries", 1, bluetooth.writes.size());
+            } finally {
+                set(activity, "mCommandID", previousCommandID);
+            }
+        });
+    }
+
+    private static void gunTelemetry(FullscreenActivity activity, int slot, int echoAndSequence,
+                                     byte[] packet, int firstSensorAndCounter, int secondSensorAndCounter) {
+        packet[0] = (byte) echoAndSequence;
+        packet[FullscreenActivity.RECOIL_OFFSET_HIT_BY1_SENSOR] = (byte) firstSensorAndCounter;
+        packet[FullscreenActivity.RECOIL_OFFSET_HIT_BY2_SENSOR] = (byte) secondSensorAndCounter;
+        receivePowerupGatt(activity, capturedTelemetry(slot, packet));
+    }
+
     private static Intent capturedTelemetry(int slot, byte[] packet) {
         return new Intent(BluetoothLeService.TELEMETRY_DATA_AVAILABLE)
                 .putExtra(BluetoothLeService.EXTRA_WEAPON_SLOT, slot)

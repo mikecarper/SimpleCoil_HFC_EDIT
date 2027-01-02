@@ -242,8 +242,17 @@ public class BluetoothLifecycleRegressionTest {
             assertEquals(1, bluetooth.closes);
             assertTrue((boolean) get("mPrimaryReconnectActive"));
             assertNull(get("mBlasterDisconnectDialog"));
+            // Keep the scheduled retry pending across resume without letting
+            // a fake disconnect start a hardware scan on the test device.
+            Runnable retry = (Runnable) get("mPrimaryReconnectRunnable");
+            assertTrue(retry != null);
+            ((Handler) get("mWeaponPairingHandler")).removeCallbacks(retry);
         });
         scenario.moveToState(Lifecycle.State.RESUMED);
+        scenario.onActivity(current -> {
+            assertTrue((boolean) get("mPrimaryReconnectActive"));
+            invoke("cancelPrimaryReconnect");
+        });
     }
 
     @Test
@@ -343,6 +352,7 @@ public class BluetoothLifecycleRegressionTest {
             assertTrue(get("mPrimaryReconnectRunnable") != null);
             assertEquals(current.getString(R.string.connect_status_reconnecting),
                     status().getText().toString());
+            invoke("cancelPrimaryReconnect");
         });
     }
 
@@ -550,9 +560,19 @@ public class BluetoothLifecycleRegressionTest {
     }
 
     private static void deliver(ScanCallback callback, boolean batch) {
-        ScanResult result = new ScanResult(BluetoothAdapter.getDefaultAdapter().getRemoteDevice(ADDRESS), null, -60, 0);
-        if (batch) callback.onBatchScanResults(Collections.singletonList(result));
-        else callback.onScanResult(0, result);
+        // Android 5 emulators have no default adapter. Use the same local
+        // transport as the GATT tests for the lifetime of this scan result.
+        try (BluetoothTestAdapter adapter = BluetoothAdapter.getDefaultAdapter() == null
+                ? new BluetoothTestAdapter(() -> {
+                    throw new AssertionError("A fake scan must never open GATT");
+                }) : null) {
+            ScanResult result = new ScanResult(BluetoothAdapter.getDefaultAdapter()
+                    .getRemoteDevice(ADDRESS), null, -60, 0);
+            if (batch) callback.onBatchScanResults(Collections.singletonList(result));
+            else callback.onScanResult(0, result);
+        } catch (Exception e) {
+            throw new AssertionError(e);
+        }
     }
 
     private TextView status() { return activity.findViewById(R.id.connect_status_tv); }

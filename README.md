@@ -599,9 +599,24 @@ The receiving player's phone applies gun damage locally. A delayed Wi-Fi
 confirmation can change the shooter's display without damaging the victim
 again. The development build stamps each gun notification with a local life
 counter at Bluetooth callback entry. Both guns advance together at spawn.
-A queued notification from an earlier life cannot deal damage after respawn,
-and a fresh hit can count immediately. The gun supplies no capture timestamp,
-so the phone cannot date a hit held inside the gun until after respawn.
+A queued notification from an earlier life cannot deal damage after respawn.
+
+The phone also checks the two IR records in each gun's existing Bluetooth
+notifications. It matches the source, shot ID (full command for grenades)
+and four-bit receiver event number, even if a record changes slot or sensor.
+A changed event number can count immediately, including jumps and 15 to 0.
+Each gun has independent counters. If both guns saw a shot, a changed event
+on the second gun can distinguish a reused shot ID within the 750 ms
+cross-gun duplicate window.
+
+For 400 ms after a respawn refill, the previous command echo helps identify
+copies of sensor hits seen within 400 ms before the refill, even across an
+idle report. Only the matching record is filtered. A fresh hit never waits
+for the echo. This adds no Bluetooth writes or network messages. After an
+800 ms telemetry outage the phone allows identical sensor records again.
+The gun supplies no hit timestamp. The phone cannot date a hit that the
+gun first reports after respawn. If a full counter cycle goes unseen, a
+new hit with identical values can look exactly like a repeat.
 
 Movement voice reminders begin after 40 seconds of inactivity, then repeat
 every 10 seconds. With GPS enabled and a satellite fix no more than 10 seconds
