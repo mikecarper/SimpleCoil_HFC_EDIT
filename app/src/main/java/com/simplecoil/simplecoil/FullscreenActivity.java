@@ -525,6 +525,7 @@ public class FullscreenActivity extends AppCompatActivity implements PopupMenu.O
     private final LastHitData mLastHitData2 = new LastHitData();
     private final LastHitData mSecondaryLastHitData1 = new LastHitData();
     private final LastHitData mSecondaryLastHitData2 = new LastHitData();
+    private final long[] mLastGunTelemetryLife = {-1, -1};
 
     private final GunBattery mGunBattery = new GunBattery(SystemClock::elapsedRealtime);
     private final GunBattery mSecondGunBattery = new GunBattery(SystemClock::elapsedRealtime);
@@ -4965,6 +4966,9 @@ public class FullscreenActivity extends AppCompatActivity implements PopupMenu.O
      * round must not suppress a real hit in the next one.
      */
     private void resetRoundTelemetryState() {
+        // Freeze out the previous round even during the new countdown.
+        BluetoothLeService.beginTelemetryLife();
+        Arrays.fill(mLastGunTelemetryLife, BluetoothLeService.telemetryLife());
         mLastHitData1.remember(0, (byte) 0);
         mLastHitData2.remember(0, (byte) 0);
         mSecondaryLastHitData1.remember(0, (byte) 0);
@@ -7630,6 +7634,7 @@ public class FullscreenActivity extends AppCompatActivity implements PopupMenu.O
         mEliminatedByTV.setVisibility(View.INVISIBLE);
         mSpawnInTV.setVisibility(View.GONE);
         resetVitalStatBars();
+        BluetoothLeService.beginTelemetryLife();
         Globals.getInstance().mGameState = Globals.GAME_STATE_RUNNING;
         displayCurrentTeam();
         updateSecondGunControls();
@@ -9259,7 +9264,7 @@ public class FullscreenActivity extends AppCompatActivity implements PopupMenu.O
                 break;
             }
         } else if (BluetoothLeService.TELEMETRY_DATA_AVAILABLE.equals(action)) {
-            processTelemetryData(intent.getByteArrayExtra(BluetoothLeService.EXTRA_DATA), true);
+            receiveGunTelemetry(intent, true);
         } else if (BluetoothLeService.ID_DATA_AVAILABLE.equals(action)) {
             mSecondaryBlasterType = intent.getByteExtra(BluetoothLeService.EXTRA_DATA,
                     BLASTER_TYPE_PISTOL);
@@ -9489,7 +9494,7 @@ public class FullscreenActivity extends AppCompatActivity implements PopupMenu.O
                     }
                 }
             } else if (BluetoothLeService.TELEMETRY_DATA_AVAILABLE.equals(action)) {
-                processTelemetryData(intent.getByteArrayExtra(BluetoothLeService.EXTRA_DATA));
+                receiveGunTelemetry(intent, false);
             } else if (BluetoothLeService.ID_DATA_AVAILABLE.equals(action)) {
                 mBlasterType = intent.getByteExtra(BluetoothLeService.EXTRA_DATA, BLASTER_TYPE_PISTOL);
                 mGunBattery.setBlasterType(mBlasterType);
@@ -10548,6 +10553,12 @@ public class FullscreenActivity extends AppCompatActivity implements PopupMenu.O
         sendUDPMessage(NetMsg.NETMSG_ALREADYDEAD, attackerID);
     }
 
+    private void receiveGunTelemetry(Intent intent, boolean secondary) {
+        long life = intent.getLongExtra(BluetoothLeService.EXTRA_TELEMETRY_LIFE,
+                BluetoothLeService.telemetryLife());
+        processTelemetryData(intent.getByteArrayExtra(BluetoothLeService.EXTRA_DATA), secondary, life);
+    }
+
     /* Telemetry data is 20 bytes of raw data in the following format:
        00 seems to be part of a continuous counter, first byte always 0 and second byte counts 0 to F, increments with each packet sent
        01 player ID, 01, 02, 03, etc. 00 when not set
@@ -10575,17 +10586,26 @@ public class FullscreenActivity extends AppCompatActivity implements PopupMenu.O
     }
 
     private void processTelemetryData(final byte[] data, boolean secondary) {
+        processTelemetryData(data, secondary, BluetoothLeService.telemetryLife());
+    }
+
+    private void processTelemetryData(final byte[] data, boolean secondary, long life) {
         if (secondary ? mSecondaryTelemetryCharacteristic == null
                 : mTelemetryCharacteristic == null)
             return;
         if (data != null && data.length > RECOIL_OFFSET_SHOTS_REMAINING) {
+            long currentLife = BluetoothLeService.telemetryLife();
+            int gun = secondary ? 1 : 0;
+            boolean stale = life != currentLife;
+            if (stale && (life != currentLife - 1 || mLastGunTelemetryLife[gun] == currentLife))
+                return;
             final boolean firstGunTelemetry = secondary ? !mSecondaryCommunicating : !mCommunicating;
             final int previousMagazine = (secondary ? mSecondaryLastShotCount : mLastShotCount) & 255;
             final boolean countRoundShots = Globals.getInstance().mGameState == Globals.GAME_STATE_RUNNING
                     && !mStartGameTimer && !roundEndReportPending() && !firstGunTelemetry
                     && (secondary ? mSecondaryReloading : mReloading) == RELOADING_STATE_NONE
                     && mPowerupUntil[Powerups.EMP] == 0;
-            if (!secondary && mTriggerPairingActive) {
+            if (!stale && !secondary && mTriggerPairingActive) {
                 // This is a level bit, so holding the trigger before this GATT
                 // connection finishes is still detected; a counter-only test
                 // could miss that first press.
@@ -10607,6 +10627,15 @@ public class FullscreenActivity extends AppCompatActivity implements PopupMenu.O
                     & (receivedHitBy1 == Globals.GRENADE_PLAYER_ID ? 0xff : 0x07));
             byte receivedShot2 = (byte) (data[RECOIL_OFFSET_HIT_BY2_SHOTID]
                     & (receivedHitBy2 == Globals.GRENADE_PLAYER_ID ? 0xff : 0x07));
+            if (stale) {
+                // Guns repeat their last hit slots. Remember only the IDs
+                // until this gun's first live packet, so a repeated slot
+                // cannot turn into fresh damage or erase a newer hit.
+                lastHitData1.remember(receivedHitBy1, receivedShot1);
+                lastHitData2.remember(receivedHitBy2, receivedShot2);
+                return;
+            }
+            mLastGunTelemetryLife[gun] = life;
             int hit_by_player1 = receivedHitBy1;
             int hit_by_player2 = receivedHitBy2;
             // Remember primary hits before gun 2's first packet, too. That

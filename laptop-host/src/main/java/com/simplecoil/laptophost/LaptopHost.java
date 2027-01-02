@@ -61,6 +61,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -860,7 +861,7 @@ public final class LaptopHost {
 
     private void publishAuthorityStateTick() {
         final byte[] payload;
-        final List<InetAddress> recipients = new ArrayList<>();
+        final AuthorityTickTargets recipients = new AuthorityTickTargets();
         synchronized (stateLock) {
             updateRoundStateLocked();
             if (!isRoundActiveLocked() || roundToken == null)
@@ -889,9 +890,13 @@ public final class LaptopHost {
             // copies retain normal Wi-Fi unicast acknowledgements and make a
             // congested access point's broadcast loss much less noticeable.
             for (Player player : players.values()) {
-                if (player.connected && !player.benched() && player.address != null
-                        && !recipients.contains(player.address))
-                    recipients.add(player.address);
+                if (player.benched()) continue;
+                ClientConnection client = player.connection;
+                // A virtual socket's logical host address does not tell us
+                // which interface a recovering phone can currently hear.
+                boolean direct = client != null && !client.closed
+                        && !(client.socket instanceof com.simplecoil.protocol.RelayMesh.VirtualSocket);
+                recipients.add(player.connected ? player.address : null, direct ? client.gpsBroadcast : null);
             }
         }
         // The relay selects its recipients once. Native broadcast and
@@ -901,15 +906,41 @@ public final class LaptopHost {
         DatagramSocket socket = udpServer;
         if (socket == null || socket.isClosed())
             return;
-        for (InetAddress address : broadcastAddresses()) {
-            if (!recipients.contains(address))
-                recipients.add(address);
+        recipients.send(socket, payload, config.udpPort, broadcastAddresses());
+    }
+
+    /** A single tick's unicast recipients and evidence for omitting the limited broadcast. */
+    static final class AuthorityTickTargets {
+        private static final InetAddress LIMITED = com.simplecoil.protocol.RelayConfig.ipv4("255.255.255.255");
+        private final Set<InetAddress> addresses = new LinkedHashSet<>();
+        private InetAddress commonBroadcast;
+        private boolean uncertain;
+
+        void add(InetAddress phone, InetAddress subnetBroadcast) {
+            if (phone != null) addresses.add(phone);
+            if (phone == null || subnetBroadcast == null
+                    || commonBroadcast != null && !commonBroadcast.equals(subnetBroadcast))
+                uncertain = true;
+            else
+                commonBroadcast = subnetBroadcast;
         }
-        for (InetAddress address : recipients) {
-            try {
-                socket.send(new DatagramPacket(payload, payload.length, address, config.udpPort));
-            } catch (IOException ignored) {
-                // The next one-second authority tick repairs a dropped send.
+
+        void send(DatagramSocket socket, byte[] payload, int port, List<InetAddress> broadcasts) {
+            // Recheck the live interface list each tick. Keep the existing
+            // fallback for split lobbies, stale interfaces and failed sends.
+            addresses.addAll(broadcasts);
+            boolean covered = false;
+            for (InetAddress address : addresses) {
+                if (covered && !uncertain && LIMITED.equals(address)) continue;
+                try {
+                    socket.send(new DatagramPacket(payload, payload.length, address, port));
+                    if (address.equals(commonBroadcast) && broadcasts.contains(address))
+                        covered = true;
+                } catch (IOException ignored) {
+                    // Keep trying every remaining destination, including the
+                    // limited broadcast, even if an individual unicast fails.
+                    uncertain = true;
+                }
             }
         }
     }

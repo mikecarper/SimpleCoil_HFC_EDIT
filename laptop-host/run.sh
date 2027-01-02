@@ -14,15 +14,6 @@ javac --release 17 --add-modules jdk.httpserver -d "$output_dir" "$source_file" 
     "$script_dir/src/main/java/com/simplecoil/laptophost/PlayerDirectory.java" \
     "$script_dir/src/main/java/com/simplecoil/laptophost/PhoneUpdateCache.java" \
     "$script_dir/src/main/java/com/simplecoil/laptophost/AdbPhoneUpdater.java" \
-    "$script_dir/../shared/src/main/java/com/simplecoil/protocol/EventMode.java" \
-    "$script_dir/../shared/src/main/java/com/simplecoil/protocol/RelayConfig.java" \
-    "$script_dir/../shared/src/main/java/com/simplecoil/protocol/RelayMesh.java" \
-    "$script_dir/../shared/src/main/java/com/simplecoil/protocol/GunBatteryHistory.java" \
-    "$script_dir/../shared/src/main/java/com/simplecoil/protocol/GameStartCountdown.java" \
-    "$script_dir/../shared/src/main/java/com/simplecoil/protocol/Powerups.java" \
-    "$script_dir/../shared/src/main/java/com/simplecoil/protocol/GpsOffset.java" \
-    "$script_dir/../shared/src/main/java/com/simplecoil/protocol/RoundRoster.java" \
-    "$script_dir/../shared/src/main/java/com/simplecoil/protocol/RoundRestart.java" \
-    "$script_dir/../shared/src/main/java/com/simplecoil/protocol/RoundStatistics.java"
+    "$script_dir/../shared/src/main/java/com/simplecoil/protocol/"*.java
 exec java --add-modules jdk.httpserver -Dsimplecoil.home="$script_dir" -cp "$output_dir" \
     com.simplecoil.laptophost.LaptopHost "$@"

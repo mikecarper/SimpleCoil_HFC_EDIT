@@ -29,7 +29,9 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.os.Binder;
+import android.os.Handler;
 import android.os.IBinder;
+import android.os.Looper;
 import android.os.SystemClock;
 import android.util.Log;
 
@@ -168,9 +170,17 @@ public class TcpClient extends Service {
     // retain a separate accepted token through the entire round/reconnect.
     private String mStatisticsRoundToken;
     private long mStatisticsStartAt = -1;
+    private long mStatisticsEndAt;
     private String mTelemetryToken;
     private long mTelemetrySequence;
     private int mTelemetryShots;
+    // Coalesce only cumulative shot statistics. Keep the tail outside the
+    // reconnect queue so continuous firing cannot evict earlier hit reports.
+    private static final long SHOT_REPORT_INTERVAL_MS = 250;
+    private final Handler mShotHandler = new Handler(Looper.getMainLooper());
+    private final Runnable mShotTimer = this::sendShotsWhenReady;
+    private int mPendingShots, mShotLife, mShotGeneration;
+    private long mNextShotReportAt;
     private JSONObject mPendingTelemetryResume;
     // Local-clock snapshots survive a transport reconnect, but never a new
     // round. They carry scan credits as well as buffs for peer-host takeover.
@@ -243,8 +253,7 @@ public class TcpClient extends Service {
             mSessionGeneration++;
             keepListening = false;
             out = null;
-            messageQueue = new ConcurrentLinkedQueue<>();
-            mPersistentDrainRequested = false;
+            resetPersistentMessagesLocked();
             mPendingTerminalEvent = null;
             mIsDedicatedServer = false;
             resetClockSyncLocked();
@@ -271,12 +280,7 @@ public class TcpClient extends Service {
         if (mDestroyed)
             return;
         if (queueMessage) {
-            // Record persistent events before scheduling work, so a reconnect
-            // cannot drain the queue before an old writer reports its failure.
-            while (messageQueue.size() >= MAX_QUEUED_PERSISTENT_MESSAGES)
-                messageQueue.poll();
-            messageQueue.offer(message);
-            sendQueuedMessages();
+            enqueuePersistentLocked(message);
             return;
         }
         final DataOutputStream writer = out;
@@ -375,7 +379,35 @@ public class TcpClient extends Service {
         }
     }
 
+    private void resetPersistentMessagesLocked() {
+        resetShotBatchLocked();
+        messageQueue = new ConcurrentLinkedQueue<>();
+        mPersistentDrainRequested = false;
+    }
+
+    private void enqueuePersistentLocked(String message) {
+        // Record persistent events before scheduling work, so a reconnect
+        // cannot drain the queue before an old writer reports its failure.
+        while (messageQueue.size() >= MAX_QUEUED_PERSISTENT_MESSAGES)
+            messageQueue.poll();
+        messageQueue.offer(message);
+        requestDrainLocked();
+    }
+
     private synchronized void sendQueuedMessages() {
+        // Registration and settings have already been scheduled on reconnect.
+        if (out != null && mPendingShots > 0) {
+            if (messageQueue.size() < MAX_QUEUED_PERSISTENT_MESSAGES) {
+                flushShotsLocked();
+                return;
+            }
+            // Let the writer free a slot before adding the offline total.
+            sendShotsWhenReady();
+        }
+        requestDrainLocked();
+    }
+
+    private void requestDrainLocked() {
         mPersistentDrainRequested = true;
         scheduleQueuedMessagesLocked();
     }
@@ -395,7 +427,11 @@ public class TcpClient extends Service {
                         String message = pending.peek();
                         if (message == null || !writeMessage(writer, message))
                             return;
-                        pending.poll();
+                        synchronized (TcpClient.this) {
+                            // An overflowing queue may have retired the head
+                            // while the native write was blocked.
+                            if (pending.peek() == message) pending.poll();
+                        }
                     }
                 } finally {
                     mPersistentDrainTaskSlots.release();
@@ -711,8 +747,10 @@ public class TcpClient extends Service {
             Globals.getInstance().mEndGameVoteRequested = false;
         }
         mActiveStartToken = roundToken;
+        if (!roundToken.equals(mStatisticsRoundToken)) resetShotBatchLocked();
         mStatisticsRoundToken = roundToken;
         mStatisticsStartAt = startAt;
+        mStatisticsEndAt = duration == 0 ? 0 : startAt + duration;
         applyTelemetryResumeLocked();
         intent.putExtra(NetMsg.INTENT_START_AT, startAt)
                 .putExtra(NetMsg.INTENT_END_AT, duration == 0 ? 0 : startAt + duration)
@@ -755,6 +793,7 @@ public class TcpClient extends Service {
                 .putExtra(NetMsg.INTENT_ROUND_TOKEN, mActiveStartToken)
                 .putExtra(NetMsg.INTENT_PEER_GAME, !mIsDedicatedServer);
         mActiveLocalStartAt = adjustedStartAt;
+        mStatisticsEndAt = adjustedEndAt;
         broadcastIfCurrentSession(generation, adjustment);
     }
 
@@ -791,8 +830,7 @@ public class TcpClient extends Service {
             mSessionPlayerID = Globals.getInstance().mPlayerID;
             // An explicit start joins a new session. Only automatic reconnects
             // inside runTcpClientSession may replay events from the previous link.
-            messageQueue = new ConcurrentLinkedQueue<>();
-            mPersistentDrainRequested = false;
+            resetPersistentMessagesLocked();
             mPendingTerminalEvent = null;
             mLastCompletedRound = 0;
             mLastCompletedRoundToken = null;
@@ -1043,8 +1081,7 @@ public class TcpClient extends Service {
             keepListening = false;
             mSessionGeneration++;
             out = null;
-            messageQueue = new ConcurrentLinkedQueue<>();
-            mPersistentDrainRequested = false;
+            resetPersistentMessagesLocked();
             // This terminal event ends the server relationship. Retaining the
             // old dedicated flag makes the next peer-host lobby send its
             // gameplay traffic down a stopped TCP connection.
@@ -1076,6 +1113,7 @@ public class TcpClient extends Service {
     }
 
     private void finishRoundToLobbyLocked(String roundToken, long completed) {
+        if (out != null) flushShotsLocked();
         mLastCompletedRound = Math.max(mLastCompletedRound, completed);
         if (roundToken == null) roundToken = mStatisticsRoundToken;
         if (roundToken != null) mLastCompletedRoundToken = roundToken;
@@ -1092,8 +1130,7 @@ public class TcpClient extends Service {
         mSeenLivePowerups.clear();
         mUnacknowledgedPowerups.clear();
         mPendingTelemetryResume = null;
-        messageQueue = new ConcurrentLinkedQueue<>();
-        mPersistentDrainRequested = false;
+        resetPersistentMessagesLocked();
     }
 
     private void finishRoundFromHost(String roundToken) {
@@ -1476,19 +1513,61 @@ public class TcpClient extends Service {
         sendPlayerGrenade(false);
     }
 
-    /** Cumulative, scoped totals survive a reconnect without counting twice. */
+    /** Send the first ammo decrement immediately, then one total per window. */
     public synchronized void reportHostedShots(int count) {
-        if (count < 1 || count > Globals.MAX_RELOAD_COUNT)
-            return;
+        if (count < 1 || count > Globals.MAX_RELOAD_COUNT) return;
+        RoundRoster.Member member = telemetryMember();
+        if (member == null) return;
+        if (mPendingShots > 0 && member.generation != mShotGeneration)
+            resetShotBatchLocked();
+        mShotGeneration = member.generation;
+        mShotLife = member.deaths;
+        boolean first = mPendingShots == 0;
+        mPendingShots = (int) Math.min(Globals.MAX_SCOREBOARD_VALUE, (long) mPendingShots + count);
+        // Once the host freezes its final report it cannot accept a late
+        // total. Avoid holding even the trailing shot near a timed ending.
+        if (mStatisticsEndAt > 0 && mStatisticsEndAt - SystemClock.elapsedRealtime() <= 1000
+                && out != null && mPersistentDrainTaskSlots.availablePermits() > 0
+                && messageQueue.size() < MAX_QUEUED_PERSISTENT_MESSAGES)
+            flushShotsLocked();
+        else if (first)
+            sendShotsWhenReady();
+    }
+
+    private synchronized void sendShotsWhenReady() {
+        if (mPendingShots == 0 || out == null) return;
+        long delay = mNextShotReportAt - SystemClock.elapsedRealtime();
+        // A blocked writer already has an earlier event to deliver. Keep
+        // accumulating until it advances or an ordering boundary forces a flush.
+        if (delay <= 0 && messageQueue.isEmpty())
+            flushShotsLocked();
+        else {
+            mShotHandler.removeCallbacks(mShotTimer);
+            mShotHandler.postDelayed(mShotTimer, delay > 0 ? delay : SHOT_REPORT_INTERVAL_MS);
+        }
+    }
+
+    private void resetShotBatchLocked() {
+        mShotHandler.removeCallbacks(mShotTimer);
+        mPendingShots = 0;
+        mNextShotReportAt = 0;
+    }
+
+    private void flushShotsLocked() {
+        if (mPendingShots == 0 || out == null
+                || messageQueue.size() >= MAX_QUEUED_PERSISTENT_MESSAGES) return;
+        int count = mPendingShots;
+        resetShotBatchLocked();
+        mNextShotReportAt = SystemClock.elapsedRealtime() + SHOT_REPORT_INTERVAL_MS;
         try {
-            JSONObject telemetry = createRoundTelemetry();
-            if (telemetry == null) return;
-            mTelemetryShots = (int) Math.min(Globals.MAX_SCOREBOARD_VALUE,
-                    (long) mTelemetryShots + count);
+            JSONObject telemetry = telemetryFrame(mShotGeneration, mShotLife);
+            mTelemetryShots = (int) Math.min(Globals.MAX_SCOREBOARD_VALUE, (long) mTelemetryShots + count);
             telemetry.put(TcpServer.JSON_TELEMETRY, TcpServer.JSON_TELEMETRY_SHOT);
-            telemetry.put(TcpServer.JSON_TELEMETRY_COUNT, count);
+            // A long outage may span several magazines. Both hosts use the
+            // cumulative total for replay and require a count from 1 to 255.
+            telemetry.put(TcpServer.JSON_TELEMETRY_COUNT, Math.min(count, Globals.MAX_RELOAD_COUNT));
             telemetry.put(TcpServer.JSON_TELEMETRY_TOTAL, mTelemetryShots);
-            sendTCPMessage(TcpServer.TCPMESSAGE_PREFIX + TcpServer.TCPPREFIX_JSON + telemetry, true);
+            enqueuePersistentLocked(TcpServer.TCPMESSAGE_PREFIX + TcpServer.TCPPREFIX_JSON + telemetry);
         } catch (JSONException e) {
             Log.w(TAG, "Unable to encode hosted shot telemetry", e);
         }
@@ -1560,7 +1639,7 @@ public class TcpClient extends Service {
         } catch (JSONException e) { Log.w(TAG, "Unable to encode round elimination", e); }
     }
 
-    private JSONObject createRoundTelemetry() throws JSONException {
+    private RoundRoster.Member telemetryMember() {
         Globals globals = Globals.getInstance();
         RoundRoster roster = globals.mRoundRoster;
         RoundRoster.Member member = roster == null ? null : roster.seat(globals.mPlayerID);
@@ -1570,13 +1649,28 @@ public class TcpClient extends Service {
                 || mStatisticsStartAt >= 0 && SystemClock.elapsedRealtime() < mStatisticsStartAt)
             return null;
         if (!roster.token.equals(mTelemetryToken)) {
+            resetShotBatchLocked();
             mTelemetryToken = roster.token;
             mTelemetrySequence = 0;
             mTelemetryShots = 0;
         }
-        return new JSONObject().put(TcpServer.JSON_ROUND_TOKEN, roster.token)
-                .put(TcpServer.JSON_TELEMETRY_GENERATION, member.generation)
-                .put(TcpServer.JSON_TELEMETRY_LIFE, member.deaths)
+        return member;
+    }
+
+    private JSONObject createRoundTelemetry() throws JSONException {
+        RoundRoster.Member member = telemetryMember();
+        if (member == null) return null;
+        // Preserve order when the writer is caught up. During an outage
+        // reserve the queue for individual events. Shot totals are cumulative
+        // across lives, and can receive their sequence after those events.
+        if (out != null && messageQueue.isEmpty()) flushShotsLocked();
+        return telemetryFrame(member.generation, member.deaths);
+    }
+
+    private JSONObject telemetryFrame(int generation, int life) throws JSONException {
+        return new JSONObject().put(TcpServer.JSON_ROUND_TOKEN, mTelemetryToken)
+                .put(TcpServer.JSON_TELEMETRY_GENERATION, generation)
+                .put(TcpServer.JSON_TELEMETRY_LIFE, life)
                 .put(TcpServer.JSON_TELEMETRY_SEQUENCE, ++mTelemetrySequence);
     }
 
@@ -1617,6 +1711,7 @@ public class TcpClient extends Service {
         if (mPendingTelemetryResume == null || !mPendingTelemetryResume.get(TcpServer.JSON_ROUND_TOKEN)
                 .equals(mStatisticsRoundToken)) return;
         if (!mStatisticsRoundToken.equals(mTelemetryToken)) {
+            resetShotBatchLocked();
             mTelemetryToken = mStatisticsRoundToken;
             mTelemetryShots = 0;
             mTelemetrySequence = 0;
@@ -1646,6 +1741,7 @@ public class TcpClient extends Service {
         final Socket connectingSocket;
         final Thread connectingThread;
         synchronized (this) {
+            flushShotsLocked();
             mSessionGeneration++;
             keepListening = false;
             mRestartAfterHostTakeover = false;
@@ -1681,8 +1777,7 @@ public class TcpClient extends Service {
             mIsDedicatedServer = false;
             resetClockSyncLocked();
             out = null;
-            messageQueue = new ConcurrentLinkedQueue<>();
-            mPersistentDrainRequested = false;
+            resetPersistentMessagesLocked();
             mPendingTerminalEvent = null;
             socket = mActiveSocket;
             clientThread = mClientThread;
@@ -1698,6 +1793,7 @@ public class TcpClient extends Service {
 
     public void leaveServer() {
         if (keepListening) {
+            synchronized (this) { flushShotsLocked(); }
             String message = TcpServer.TCPMESSAGE_PREFIX + TcpServer.TCPPREFIX_MESG + NetMsg.NETMSG_LEAVE;
             sendPriorityTCPMessage(message);
             stopTcpClient();
@@ -1707,6 +1803,7 @@ public class TcpClient extends Service {
     /** Leave a dedicated game without requesting that the host end its round. */
     public void quitGame() {
         if (keepListening) {
+            synchronized (this) { flushShotsLocked(); }
             String message = TcpServer.TCPMESSAGE_PREFIX + TcpServer.TCPPREFIX_MESG + NetMsg.NETMSG_QUIT;
             sendPriorityTCPMessage(message);
             stopTcpClient();

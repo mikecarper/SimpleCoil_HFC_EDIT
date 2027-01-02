@@ -32,6 +32,12 @@ phone misses a host tick, it waits the 20% drift allowance (200 ms) and then
 fills only newer rows from the player snapshots it overheard; delayed data
 never replaces newer state.
 
+The development host keeps every per-phone unicast. When all active phones
+connect directly through one known subnet, a successful directed broadcast
+lets it skip the extra 255.255.255.255 copy. It keeps the extra copy when
+routes are uncertain, a phone needs the relay, or a send fails locally.
+Discovery remains unchanged. A successful send alone cannot confirm receipt.
+
 Latency-sensitive combat remains phone-to-phone: every phone can overhear each
 32-byte initial event, only its target sends a unicast ACK, and any 20 ms and
 60 ms retries are unicast only to that target. The laptop also records valid

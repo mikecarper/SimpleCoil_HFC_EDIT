@@ -117,6 +117,16 @@ public class RoundReportTcpRegressionTest {
         set("out", new DataOutputStream(firstStream));
         client.reportHostedShots(3);
         client.reportHostedShots(4);
+        // The first shot goes immediately. Let the trailing statistics
+        // window close before waiting for the writer's completion barrier.
+        long deadline = SystemClock.elapsedRealtime() + 3000;
+        while (true) {
+            synchronized (client) {
+                if ((long) get("mTelemetrySequence") >= 2) break;
+            }
+            assertTrue("Missing trailing shot total", SystemClock.elapsedRealtime() < deadline);
+            SystemClock.sleep(10);
+        }
         awaitSender();
         DataInputStream first = new DataInputStream(new ByteArrayInputStream(firstStream.toByteArray()));
         assertEquals(3, json(first.readUTF()).getInt("total"));

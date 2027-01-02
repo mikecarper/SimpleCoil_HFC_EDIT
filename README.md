@@ -393,6 +393,15 @@ event filters, the final statistics, and a downloadable JSON report. Reports
 survive lobby resets and are saved locally; they do not require GPS or a cloud
 service. See [laptop-host/README.md](laptop-host/README.md) for report storage.
 
+The development phone build reports the first ammo change promptly on an
+idle connection. During continuous fire it combines further changes into
+cumulative TCP shot totals at 250 ms intervals. Hits, grenade hits and
+eliminations go immediately. The phone can send a total early before those
+events and during the final second of a timed game. While disconnected,
+the phone holds the running shot count separately so firing cannot fill
+the 64-message reconnect queue. The host can recover the count from a
+later total, even if it missed an intermediate one.
+
 In the lobby, tap **Make this phone host** to choose a phone explicitly. Idle
 phones on the same Wi-Fi move to it and suppress automatic phone hosting while
 it remains reachable. The selected phone shows **This phone is the selected host**;
@@ -585,6 +594,14 @@ three sends; duplicate events are ACKed but applied only once. Combat uses its
 own bounded sender so a hit cannot sit behind a full 32-phone authority
 fan-out. Untargeted shot feedback is sent once, while the cumulative one-second
 snapshots remain the final repair path for a completely missed combat burst.
+
+The receiving player's phone applies gun damage locally. A delayed Wi-Fi
+confirmation can change the shooter's display without damaging the victim
+again. The development build stamps each gun notification with a local life
+counter at Bluetooth callback entry. Both guns advance together at spawn.
+A queued notification from an earlier life cannot deal damage after respawn,
+and a fresh hit can count immediately. The gun supplies no capture timestamp,
+so the phone cannot date a hit held inside the gun until after respawn.
 
 Movement voice reminders begin after 40 seconds of inactivity, then repeat
 every 10 seconds. With GPS enabled and a satellite fix no more than 10 seconds

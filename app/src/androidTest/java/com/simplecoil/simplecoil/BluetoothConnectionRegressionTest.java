@@ -203,13 +203,17 @@ public class BluetoothConnectionRegressionTest {
         first[FullscreenActivity.RECOIL_OFFSET_SHOTS_REMAINING] = 29;
         second[FullscreenActivity.RECOIL_OFFSET_SHOTS_REMAINING] = 28;
         original.telemetry.setValue(first);
+        long beforeSpawn = BluetoothLeService.telemetryLife();
         runAcrossTransition(() -> callback.onCharacteristicChanged(original.gatt, original.telemetry), () -> {
+            BluetoothLeService.beginTelemetryLife();
             first[FullscreenActivity.RECOIL_OFFSET_SHOTS_REMAINING] = 99;
             original.telemetry.setValue(second);
         });
         callback.onCharacteristicChanged(original.gatt, original.telemetry);
         assertEquals(Arrays.asList(BluetoothLeService.TELEMETRY_DATA_AVAILABLE,
                 BluetoothLeService.TELEMETRY_DATA_AVAILABLE), actions());
+        assertEquals(beforeSpawn, service.events.get(0).getLongExtra(BluetoothLeService.EXTRA_TELEMETRY_LIFE, -1));
+        assertEquals(beforeSpawn + 1, service.events.get(1).getLongExtra(BluetoothLeService.EXTRA_TELEMETRY_LIFE, -1));
         assertEquals(29, service.events.get(0).getByteArrayExtra(BluetoothLeService.EXTRA_DATA)
                 [FullscreenActivity.RECOIL_OFFSET_SHOTS_REMAINING]);
         assertEquals(28, service.events.get(1).getByteArrayExtra(BluetoothLeService.EXTRA_DATA)

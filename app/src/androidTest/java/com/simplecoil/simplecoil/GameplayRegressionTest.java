@@ -1982,6 +1982,55 @@ public class GameplayRegressionTest {
     }
 
     @Test
+    public void queuedGunHitsCannotCrossRespawnOrHideFreshHitsOnEitherGun() {
+        scenario.onActivity(activity -> {
+            try (PowerupDualGunFixture guns = new PowerupDualGunFixture(activity)) {
+                Globals globals = Globals.getInstance();
+                globals.mFullHealth = 20;
+                globals.mFullShields = 0;
+                globals.mGameState = Globals.GAME_STATE_ELIMINATED;
+                set(activity, "mSecondaryLastShotCount", (byte) 30);
+                byte[] primary = telemetryPacket(17, 1, 0, 0);
+                byte[] secondary = telemetryPacket(0, 0, 18, 3);
+                Intent queuedPrimary = capturedTelemetry(0, primary);
+                Intent queuedSecondary = capturedTelemetry(1, secondary);
+
+                // The GATT callbacks ran while dead. The receiver gets both
+                // notifications only after the real respawn has restored health.
+                invoke(activity, "finishSpawn", new Class<?>[]{boolean.class}, false);
+                assertEquals(Globals.GAME_STATE_RUNNING, globals.mGameState);
+                assertTrue(BluetoothLeService.telemetryLife() > queuedPrimary.getLongExtra(
+                        BluetoothLeService.EXTRA_TELEMETRY_LIFE, -1));
+                receivePowerupGatt(activity, queuedPrimary);
+                receivePowerupGatt(activity, queuedSecondary);
+                assertEquals(20, get(activity, "mHealth"));
+                assertEquals(0, get(activity, "mHitsTaken"));
+
+                // Fresh notifications can still carry the blasters' old hit IDs.
+                receivePowerupGatt(activity, capturedTelemetry(0, primary));
+                receivePowerupGatt(activity, capturedTelemetry(1, secondary));
+                assertEquals(20, get(activity, "mHealth"));
+                assertEquals(0, get(activity, "mHitsTaken"));
+                assertTrue(udp.messages.isEmpty());
+
+                // No grace period. Accept a new shot alongside the cached one.
+                receivePowerupGatt(activity, capturedTelemetry(0, telemetryPacket(17, 1, 17, 2)));
+                assertEquals(15, get(activity, "mHealth"));
+                receivePowerupGatt(activity, capturedTelemetry(1, telemetryPacket(18, 4, 18, 3)));
+                assertEquals(8, get(activity, "mHealth"));
+                assertEquals(2, get(activity, "mHitsTaken"));
+            }
+        });
+    }
+
+    private static Intent capturedTelemetry(int slot, byte[] packet) {
+        return new Intent(BluetoothLeService.TELEMETRY_DATA_AVAILABLE)
+                .putExtra(BluetoothLeService.EXTRA_WEAPON_SLOT, slot)
+                .putExtra(BluetoothLeService.EXTRA_TELEMETRY_LIFE, BluetoothLeService.telemetryLife())
+                .putExtra(BluetoothLeService.EXTRA_DATA, packet.clone());
+    }
+
+    @Test
     public void nextRoundCanShowHitConfirmationBeforeThePreviousCleanupDeadline() {
         scenario.onActivity(activity -> {
             receiveNetwork(activity, new Intent(NetMsg.NETMSG_HIT));

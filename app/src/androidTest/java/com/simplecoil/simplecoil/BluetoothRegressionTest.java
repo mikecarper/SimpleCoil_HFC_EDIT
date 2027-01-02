@@ -136,12 +136,17 @@ public class BluetoothRegressionTest {
         data[8] = 1;
         characteristic.setValue(data);
         Method broadcast = BluetoothLeService.class.getDeclaredMethod(
-                "broadcastUpdate", BluetoothGattCharacteristic.class);
+                "broadcastUpdate", BluetoothGattCharacteristic.class, byte[].class, long.class);
         broadcast.setAccessible(true);
-        broadcast.invoke(service, characteristic);
+        long life = BluetoothLeService.telemetryLife();
+        broadcast.invoke(service, characteristic, data, life);
         data[8] = 2;
-        broadcast.invoke(service, characteristic);
+        broadcast.invoke(service, characteristic, data, life);
         assertEquals(2, service.broadcasts.size());
+        for (Intent intent : service.broadcasts) {
+            assertTrue(intent.hasExtra(BluetoothLeService.EXTRA_TELEMETRY_LIFE));
+            assertEquals(life, intent.getLongExtra(BluetoothLeService.EXTRA_TELEMETRY_LIFE, -1));
+        }
         byte[] expectedFirst = data.clone();
         expectedFirst[8] = 1;
         assertArrayEquals(expectedFirst, service.broadcasts.get(0).getByteArrayExtra(BluetoothLeService.EXTRA_DATA));

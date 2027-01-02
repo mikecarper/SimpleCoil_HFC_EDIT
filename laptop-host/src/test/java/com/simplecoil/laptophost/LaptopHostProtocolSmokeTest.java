@@ -45,7 +45,62 @@ public final class LaptopHostProtocolSmokeTest {
     private static final long GPS_UTC_BASE = 1_800_000_000_000L;
     private static final HttpClient WIFI_HTTP = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(1)).build();
 
+    private static void verifyAuthorityTickTargets() throws IOException {
+        InetAddress wifi = InetAddress.getByName("192.0.2.255");
+        InetAddress other = InetAddress.getByName("198.51.100.255");
+        InetAddress limited = InetAddress.getByName("255.255.255.255");
+        InetAddress phone = InetAddress.getByName("192.0.2.1");
+        InetAddress second = InetAddress.getByName("198.51.100.2");
+        byte[] tick = new byte[1264];
+        List<InetAddress> sent = new ArrayList<>();
+        class Capture extends DatagramSocket {
+            InetAddress fail;
+            Capture() throws IOException { super((java.net.SocketAddress) null); }
+            @Override public void send(DatagramPacket packet) throws IOException {
+                require(packet.getData() == tick && packet.getPort() == UDP_PORT, "changed tick payload or port");
+                sent.add(packet.getAddress());
+                if (packet.getAddress().equals(fail)) throw new IOException("interface went down");
+            }
+        }
+        try (Capture socket = new Capture()) {
+            LaptopHost.AuthorityTickTargets full = new LaptopHost.AuthorityTickTargets();
+            List<InetAddress> expected = new ArrayList<>();
+            for (int i = 1; i <= 32; i++) {
+                InetAddress address = InetAddress.getByName("192.0.2." + i);
+                full.add(address, wifi);
+                expected.add(address);
+            }
+            expected.add(wifi);
+            full.send(socket, tick, UDP_PORT, List.of(wifi, limited));
+            require(sent.equals(expected), "expected 32 unicasts and one working subnet broadcast");
+
+            for (InetAddress subnet : new InetAddress[]{other, null}) {
+                sent.clear();
+                LaptopHost.AuthorityTickTargets mixed = new LaptopHost.AuthorityTickTargets();
+                mixed.add(phone, wifi);
+                mixed.add(second, subnet);
+                mixed.send(socket, tick, UDP_PORT, List.of(wifi, other, limited));
+                require(sent.equals(List.of(phone, second, wifi, other, limited)),
+                        "multiple networks or a relay-only phone lost fallback delivery");
+            }
+            sent.clear();
+            LaptopHost.AuthorityTickTargets stale = new LaptopHost.AuthorityTickTargets();
+            stale.add(phone, wifi);
+            stale.send(socket, tick, UDP_PORT, List.of(other, limited));
+            require(sent.equals(List.of(phone, other, limited)), "removed interface suppressed fallback");
+            for (InetAddress failed : List.of(phone, wifi)) {
+                sent.clear();
+                LaptopHost.AuthorityTickTargets error = new LaptopHost.AuthorityTickTargets();
+                error.add(phone, wifi);
+                socket.fail = failed;
+                error.send(socket, tick, UDP_PORT, List.of(wifi, limited));
+                require(sent.equals(List.of(phone, wifi, limited)), "failed send suppressed fallback");
+            }
+        }
+    }
+
     public static void main(String[] args) throws Exception {
+        verifyAuthorityTickTargets();
         System.setProperty("simplecoil.phoneupdates.enabled", "false");
         System.setProperty("simplecoil.adb.updates.enabled", "false");
         System.setProperty("simplecoil.reports", Files.createTempDirectory("simplecoil-smoke-reports").toString());

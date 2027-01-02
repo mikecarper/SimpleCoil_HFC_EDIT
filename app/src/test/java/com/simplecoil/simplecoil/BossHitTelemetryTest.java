@@ -35,6 +35,56 @@ import static org.junit.Assert.assertEquals;
 @Config(manifest = Config.NONE, sdk = 28)
 @LooperMode(LooperMode.Mode.PAUSED)
 public class BossHitTelemetryTest {
+    @Test public void queuedHitsFromPreviousLifeOnlyPrimeThatGunsHitHistory() throws Exception {
+        for (boolean secondary : new boolean[] {false, true}) try (Fixture fixture = new Fixture()) {
+            long old = BluetoothLeService.telemetryLife();
+            byte[] first = packet(17, 1, 0, 0);
+            byte[] second = packet(0, 0, 17, 2);
+            BluetoothLeService.beginTelemetryLife();
+            fixture.receive(first, secondary, old);
+            fixture.receive(second, secondary, old);
+            fixture.receive(second, secondary);
+            fixture.assertDamage(100, 0);
+            byte[] fresh = packet(17, 3, 17, 2);
+            fixture.receive(fresh, secondary);
+            fixture.assertDamage(95, 1);
+            // Even a late idle packet must not clear the live dedup history.
+            fixture.receive(packet(0, 0, 0, 0), secondary, old);
+            fixture.receive(fresh, secondary);
+            fixture.assertDamage(95, 1);
+        }
+    }
+
+    @Test public void previousLifeCannotDrainAmmoOrReplayGrenadeDamage() throws Exception {
+        try (Fixture fixture = new Fixture()) {
+            long old = BluetoothLeService.telemetryLife();
+            BluetoothLeService.beginTelemetryLife();
+            byte[] delayed = grenade(0x91);
+            delayed[FullscreenActivity.RECOIL_OFFSET_SHOTS_REMAINING] = 2;
+            delayed[FullscreenActivity.RECOIL_OFFSET_RELOAD_TRIGGER_COUNTER] = 4;
+            fixture.receive(delayed, true, old);
+            assertEquals((byte) 30, get(fixture.activity, "mSecondaryLastShotCount"));
+            assertEquals((byte) 0, get(fixture.activity, "mSecondaryLastTriggerCount"));
+            fixture.receive(grenade(0x91), true);
+            fixture.assertDamage(100, 0);
+            fixture.receive(grenade(0x11), true);
+            fixture.assertDamage(95, 1);
+        }
+    }
+
+    @Test public void aHitFromTwoLivesAgoCannotMaskAReusedShotId() throws Exception {
+        try (Fixture fixture = new Fixture()) {
+            long old = BluetoothLeService.telemetryLife();
+            BluetoothLeService.beginTelemetryLife();
+            BluetoothLeService.beginTelemetryLife();
+            byte[] hit = packet(17, 1, 0, 0);
+            fixture.receive(hit, false, old);
+            fixture.assertDamage(100, 0);
+            fixture.receive(hit, false);
+            fixture.assertDamage(95, 1);
+        }
+    }
+
     @Test public void anIdleOtherGunCannotReplayEitherGunsCachedHit() throws Exception {
         for (boolean secondary : new boolean[] {false, true}) try (Fixture fixture = new Fixture()) {
             byte[] hit = packet(17, 1, 0, 0);
@@ -207,6 +257,11 @@ public class BossHitTelemetryTest {
 
         void receive(byte[] data, boolean secondary) throws Exception {
             invoke(activity, "processTelemetryData", new Class<?>[] {byte[].class, boolean.class}, data, secondary);
+        }
+
+        void receive(byte[] data, boolean secondary, long life) throws Exception {
+            invoke(activity, "processTelemetryData", new Class<?>[] {byte[].class, boolean.class, long.class},
+                    data, secondary, life);
         }
 
         void assertDamage(int health, int hits) throws Exception {
